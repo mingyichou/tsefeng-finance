@@ -11,7 +11,7 @@
   - doctor_visit_stats               → 診數 + 各類健保人次（舊制業績獎金）
   - doctor_cash_monthly (view)       → 自費月度總計（抽成基底）
   - doctor_outpatient_summary        → 複針/A91 人數；健保總額/藥費（新制健保業績獎金）
-  - doctor_commission_rules          → 抽成率（預設 20/40/10/50、診察費 0）
+  - doctor_commission_rules          → 抽成率（預設 20/40/10/50、診察費 0、代煎費 0 [v17]）
   - doctor_commission_overrides      → 醫師個別覆寫（如周醫師診察費 50%）
   - doctor_insurance_deductions      → 勞健保扣除額
   - bonus_rules                      → 業績獎金門檻 15.1
@@ -100,7 +100,15 @@ COMMISSION_FIELDS = [
     "registration", "internal_drug", "external_drug",
     "acupuncture", "trauma", "dislocation",
     "wellness", "herb_decoction", "consult", "lab", "other",
+    "decoction_fee",   # v17 代煎費：預設抽成 0%（院長 2026-12-01：不計獎金）；view 缺此欄時視為 0
 ]
+# 抽成欄位中文名（薪資頁明細表／薪資單用）
+COMMISSION_LABEL = {
+    "registration": "掛號費", "internal_drug": "內服藥", "external_drug": "外用藥",
+    "acupuncture": "針灸費", "trauma": "傷科費", "dislocation": "脫臼費",
+    "wellness": "保養費", "herb_decoction": "飲片費", "consult": "診察費",
+    "lab": "檢驗費", "other": "其它", "decoction_fee": "代煎費",
+}
 
 # doctor_salary_monthly v15 新增欄位（migration 未跑時寫入要剔除）
 DUAL_DB_FIELDS = (

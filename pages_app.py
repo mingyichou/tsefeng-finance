@@ -1958,8 +1958,8 @@ def page_import():
 
     st.divider()
 
-    # ─── 科中進貨價目表（金流結算用）──────────────
-    _section_tcm_concentrate_pricing()
+    # ─── 科中成本表（金流結算用；v17 以盤點系統成本表為準）───
+    _section_tcm_cost_table()
 
     st.divider()
 
@@ -1980,7 +1980,6 @@ def page_import():
     st.divider()
     st.markdown("**🚧 其他資料來源（待實作）：**")
     st.markdown("""
-    - 員工薪資表、@科中進貨價目表
     - 自費商品其他 sheets（自費藥粉、金流計算表）
     """)
 
@@ -2466,6 +2465,7 @@ def _section_cash_visits():
     errors: list[str] = []
 
     mismatches: list[str] = []  # 檔名推測診所與選擇不一致的清單
+    col_notes: list[str] = []   # v17：欄位辨識備註（如「第 17 欄無標題視為代煎費」）
 
     for f in uploaded_files:
         try:
@@ -2503,7 +2503,11 @@ def _section_cash_visits():
                 "檔案總計": totals["file_total"],
                 "對帳": "✅" if totals["matches"] else "❌",
                 "對帳模式": totals["registration_handling"],
+                # v17：代煎費（抽成 0%）；舊版報表無此欄 → 顯示「無此欄」
+                "代煎費": totals["decoction_total"] if totals["has_decoction_col"] else "無此欄",
             })
+            for n in totals.get("notes") or []:
+                col_notes.append(f"{f.name}：{n}")
         except Exception as e:
             errors.append(f"{f.name}：{e}")
 
@@ -2517,6 +2521,14 @@ def _section_cash_visits():
 
     st.markdown("**檔案彙整：**")
     st.dataframe(pd.DataFrame(summaries), use_container_width=True, hide_index=True)
+    if col_notes:
+        st.info("ℹ️ 欄位辨識備註：\n\n" + "\n".join(f"- {n}" for n in col_notes))
+    decoction_sum = sum(s["代煎費"] for s in summaries if isinstance(s["代煎費"], int))
+    if decoction_sum:
+        st.info(
+            f"ℹ️ 本批代煎費合計 **{decoction_sum:,}** 元：照實匯入，但抽成率預設 **0%**（不計獎金，"
+            "院長 2026-12-01）。寫入需先執行 migration_v16_to_v17.sql（doctor_cash_visits.decoction_fee）。"
+        )
 
     bad = [s for s in summaries if s["對帳"] != "✅"]
     if bad:
@@ -2546,7 +2558,7 @@ def _section_cash_visits():
             "visit_date", "chart_no", "diagnosis", "prescription",
             "registration", "internal_drug", "external_drug", "acupuncture",
             "trauma", "dislocation", "wellness", "herb_decoction",
-            "consult", "lab", "other", "cash_total",
+            "consult", "lab", "other", "decoction_fee", "cash_total",
         ]
         preview = pd.DataFrame(all_records)[preview_cols]
         st.dataframe(preview.head(10), use_container_width=True)
@@ -2894,117 +2906,202 @@ def _section_self_pay_pricing():
             st.error(f"寫入失敗：{e}")
 
 
-def _section_tcm_concentrate_pricing():
-    """
-    科中進貨價目表 — 全表 single source of truth（澤豐澤沛金流結算用）
+def _tcm_cost_status(sb) -> dict | None:
+    """tcm_concentrate_pricing 目前狀態：{count, fang, single, source, uploaded_at, is_cost}；讀取失敗 → None。"""
+    resp = sb.table("tcm_concentrate_pricing").select("id", count="exact").limit(1).execute()
+    count = resp.count if resp.count is not None else 0
+    if not count:
+        return {"count": 0}
+    fang = (
+        sb.table("tcm_concentrate_pricing").select("id", count="exact")
+        .eq("category", "複方").limit(1).execute().count or 0
+    )
+    latest = (
+        sb.table("tcm_concentrate_pricing").select("source_filename, uploaded_at")
+        .order("uploaded_at", desc=True).limit(1).execute().data or [{}]
+    )[0]
+    from data_processor.tcm_cost import is_cost_basis
+    return {
+        "count": count, "fang": fang, "single": count - fang,
+        "source": latest.get("source_filename") or "（未知）",
+        "uploaded_at": (latest.get("uploaded_at") or "")[:16].replace("T", " "),
+        "is_cost": is_cost_basis(latest.get("source_filename")),
+    }
 
-    上傳邏輯：DELETE 全表 + INSERT 全部新資料
-    僅解析 sheet「科學中藥-複」+「科學中藥-單方」；廠商白名單：天一/港香蘭/莊松榮/科達/順天堂/仙豐
-    """
-    from data_processor.tcm_concentrate import parse_tcm_concentrate
 
-    st.subheader("🧪 科中進貨價目表（金流結算用，全表覆蓋）")
+def _tcm_cost_overwrite(sb, records: list[dict]) -> int:
+    """DELETE 整張 tcm_concentrate_pricing + 分批 INSERT。筆數過少視為讀取不完整 → 不動 DB。"""
+    from data_processor.tcm_cost import MIN_RECORDS_TO_OVERWRITE
+    if len(records) < MIN_RECORDS_TO_OVERWRITE:
+        raise ValueError(f"只取得 {len(records)} 筆（< {MIN_RECORDS_TO_OVERWRITE}），疑似讀取不完整，未覆蓋既有資料")
+    sb.table("tcm_concentrate_pricing").delete().neq("id", -1).execute()
+    for i in range(0, len(records), 500):
+        sb.table("tcm_concentrate_pricing").insert(records[i:i + 500]).execute()
+    return len(records)
+
+
+def _render_tcm_cost_meta(meta: dict) -> None:
+    """更新／解析結果摘要（來源、廠牌倍數、特. 未對應、無價格品項…）。"""
+    bits = []
+    if meta.get("by_kind"):
+        bits.append("品項數：" + "／".join(f"{k} {v}" for k, v in meta["by_kind"].items()))
+    if meta.get("text_cells"):
+        bits.append(f"文字格（時價等）略過 {meta['text_cells']} 格")
+    if meta.get("duplicates"):
+        bits.append(f"同名重複略過 {meta['duplicates']} 格")
+    if bits:
+        st.caption("；".join(bits))
+    if meta.get("brands"):
+        with st.expander("📐 盤點系統廠牌成本倍數（成本＝進價×倍數，無條件進位）"):
+            st.dataframe(
+                pd.DataFrame(meta["brands"], columns=["類別", "廠牌", "算式", "倍數"]),
+                use_container_width=True, hide_index=True,
+            )
+    if meta.get("unlinked_special"):
+        st.caption("⚠️ 特. 品項找不到同名健保來源（無成本，未入表）：" + "、".join(meta["unlinked_special"]))
+    if meta.get("no_price"):
+        with st.expander(f"ℹ️ 盤點系統無任何進價的品項 {len(meta['no_price'])} 個（未入表）"):
+            st.write("、".join(meta["no_price"]))
+
+
+def _section_tcm_cost_table():
+    """
+    科中成本表 — 全表 single source of truth（澤豐澤沛金流結算用；v17 起以盤點系統成本表為準）
+
+    兩種來源，皆 DELETE 全表 + INSERT（tcm_concentrate_pricing.price ＝ 成本）：
+      A. 🔄 從盤點系統更新：讀 tcm-inventory Supabase（secrets [tcm_inventory] url/secret_key）算成本 → 一鍵覆蓋，副本留在本系統
+      B. 📤 上傳成本表 Excel（離線備援）：盤點系統匯出的「科中進貨成本價目&叫貨順序表_{診所}_{YYYYMMDD}.xlsx」→ 預覽 → 確認覆蓋
+    下方「🔍 查成本」直接查本系統 DB 副本，確認 廠牌 × 品項 → 成本 對得上。
+    """
+    from data_processor.tcm_cost import (
+        fetch_cost_rows_from_inventory, parse_cost_workbook, pivot_costs,
+    )
+    from datetime import date
+
+    st.subheader("🧪 科中成本表（金流結算用，全表覆蓋）")
     st.caption(
-        "🔄 **每次上傳會完全覆蓋舊資料**。僅解析「科學中藥-複」+「科學中藥-單方」"
-        "兩個 sheet。廠商白名單：天一/港香蘭/莊松榮/科達/順天堂/仙豐"
-        "（順天堂K裝、莊無 不參與計算）。供「澤豐澤沛金流結算」頁面試算用，"
-        "不影響月度 P&L 認列。"
+        "來源＝中藥盤點系統「💰 進價/成本表」的**成本**（進價 × 廠牌倍數、無條件進位；倍數已含 0.65/0.70 折數），"
+        "金流結算的調貨金額 ＝ 數量 × 成本。平時按「從盤點系統更新」即可，副本保留在本系統、結算不必再連過去；"
+        "盤點系統連不上或授權失效時，改上傳盤點系統匯出的「科中進貨成本價目&叫貨順序表_{診所}_{日期}.xlsx」。"
     )
 
     sb = get_authed_client()
-
-    try:
-        # 用 count=exact 取得真實筆數（避免被 1000 列預設上限誤導）
-        resp = (
-            sb.table("tcm_concentrate_pricing").select("id", count="exact")
-            .limit(1).execute()
-        )
-        existing_count = resp.count if resp.count is not None else 0
-        if existing_count:
-            cat_resp = (
-                sb.table("tcm_concentrate_pricing")
-                .select("category", count="exact")
-                .eq("category", "複方").limit(1).execute()
-            )
-            fang_count = cat_resp.count if cat_resp.count is not None else 0
-            single_count = existing_count - fang_count
-            st.info(
-                f"📋 目前 DB 有 **{existing_count}** 筆 "
-                f"(複方 {fang_count} / 單方 {single_count})"
-            )
-        else:
-            st.info("📋 目前 DB 為空")
-    except Exception as e:
-        st.warning(
-            f"讀取 DB 狀態失敗：{e}（請確認 tcm_concentrate_pricing 表已建立，"
-            "schema 見頁面下方說明）"
-        )
-
-    uploaded = st.file_uploader(
-        "上傳新版「@科中進貨價目表.xlsx」（取代既有資料）",
-        type=["xlsx"],
-        key="tcm_pricing_uploader",
-    )
-
-    from datetime import date
     effective_month = date.today().replace(day=1).isoformat()
 
-    if not uploaded:
-        with st.expander("📐 首次使用：建表 SQL"):
-            st.code(
-                "CREATE TABLE IF NOT EXISTS tcm_concentrate_pricing (\n"
-                "  id SERIAL PRIMARY KEY,\n"
-                "  category TEXT NOT NULL CHECK (category IN ('複方','單方')),\n"
-                "  product_name TEXT NOT NULL,\n"
-                "  vendor TEXT NOT NULL,\n"
-                "  price NUMERIC(10,2) NOT NULL,\n"
-                "  effective_month DATE,\n"
-                "  source_filename TEXT,\n"
-                "  uploaded_at TIMESTAMPTZ DEFAULT NOW(),\n"
-                "  UNIQUE (category, product_name, vendor)\n"
-                ");",
-                language="sql",
-            )
-        return
+    # 上一輪動作的結果（rerun 後顯示）
+    flash = st.session_state.pop("tcm_cost_flash", None)
+    if flash:
+        st.success(flash["msg"])
+        _render_tcm_cost_meta(flash.get("meta") or {})
 
+    # ── 目前狀態 ──
     try:
-        records = parse_tcm_concentrate(uploaded, uploaded.name, effective_month)
+        status = _tcm_cost_status(sb)
     except Exception as e:
-        st.error(f"解析失敗：{e}")
-        return
-    if not records:
-        st.warning("無可匯入的資料（請檢查 sheet 名稱是否為「科學中藥-複」「科學中藥-單方」）")
-        return
+        status = None
+        st.warning(f"讀取 DB 狀態失敗：{e}（請確認 tcm_concentrate_pricing 表已建立）")
+    if status is not None:
+        if not status["count"]:
+            st.info("📋 目前 DB 為空 — 請按「從盤點系統更新」或上傳成本表")
+        else:
+            st.info(
+                f"📋 目前 DB **{status['count']}** 筆（複方 {status['fang']} / 單方 {status['single']}）｜"
+                f"來源：{status['source']}｜寫入時間：{status['uploaded_at']}"
+            )
+            if not status["is_cost"]:
+                st.warning(
+                    "⚠️ 目前資料仍是**舊版進價表**（金流結算暫以 進價 × 0.65/0.70 計算）。"
+                    "請按下方「從盤點系統更新」換成成本表。"
+                )
 
-    df = pd.DataFrame(records)
-    st.success(f"✅ 解析 {len(records)} 筆")
+    col_a, col_b = st.columns(2)
 
-    by_cv = df.groupby(["category", "vendor"], as_index=False).size()
-    by_cv.columns = ["category", "廠商", "筆數"]
-    st.markdown("**按 (類別, 廠商) 彙總：**")
-    st.dataframe(by_cv, use_container_width=True, hide_index=True)
-
-    st.markdown("**逐筆預覽（前 200 筆）：**")
-    st.dataframe(
-        df[["category", "product_name", "vendor", "price"]].head(200),
-        use_container_width=True, height=300, hide_index=True,
-    )
-
-    st.warning(
-        "⚠️ 確認匯入會 **DELETE 整張 tcm_concentrate_pricing 表 + 重新 INSERT**。"
-    )
-
-    if st.button(
-        f"💾 確認覆蓋全表（{len(records)} 筆）",
-        type="primary", key="tcm_pricing_save_btn",
-    ):
+    # ── A. 從盤點系統更新 ──
+    with col_a:
+        st.markdown("**A. 🔄 從盤點系統更新（建議）**")
         try:
-            sb.table("tcm_concentrate_pricing").delete().neq("id", -1).execute()
-            sb.table("tcm_concentrate_pricing").insert(records).execute()
-            st.success(f"✅ 已清空舊資料並寫入 {len(records)} 筆")
-            st.balloons()
+            inv_cfg = st.secrets.get("tcm_inventory")
+        except Exception:   # 本機無 secrets.toml 時 st.secrets 會丟錯
+            inv_cfg = None
+        inv_url = (inv_cfg or {}).get("url")
+        inv_key = (inv_cfg or {}).get("secret_key") or (inv_cfg or {}).get("key")
+        if not inv_url or not inv_key:
+            st.warning(
+                "尚未設定盤點系統連線。請在 Streamlit Cloud → App settings → Secrets 加入：\n\n"
+                "```toml\n[tcm_inventory]\nurl = \"https://<盤點系統 project>.supabase.co\"\n"
+                "secret_key = \"<盤點系統 Supabase secret key（service_role）>\"\n```\n"
+                "盤點系統有 RLS，anon key 讀不到資料，需用 secret key；本功能只讀取、不寫入盤點系統。"
+                "設定前可先用 B 上傳成本表。"
+            )
+        else:
+            st.caption("每按一次就從盤點系統抓最新成本、整張覆蓋本系統副本（筆數異常過少時不覆蓋）。")
+            if st.button("🔄 從盤點系統下載最新成本表並覆蓋", type="primary", key="tcm_cost_fetch_btn"):
+                with st.spinner("連線盤點系統、計算成本中…"):
+                    try:
+                        records, meta = fetch_cost_rows_from_inventory(inv_url, inv_key, effective_month)
+                        n = _tcm_cost_overwrite(sb, records)
+                    except Exception as e:
+                        st.error(f"更新失敗（DB 未變動）：{e}")
+                    else:
+                        st.session_state["tcm_cost_flash"] = {
+                            "msg": f"✅ 已從盤點系統更新 {n} 筆成本（{meta['as_of']}）", "meta": meta,
+                        }
+                        st.rerun()
+
+    # ── B. 上傳成本表 Excel ──
+    with col_b:
+        st.markdown("**B. 📤 上傳成本表 Excel（備援）**")
+        uploaded = st.file_uploader(
+            "盤點系統匯出的「科中進貨成本價目&叫貨順序表_{診所}_{YYYYMMDD}.xlsx」",
+            type=["xlsx"], key="tcm_cost_uploader",
+        )
+        if uploaded:
+            try:
+                records, meta = parse_cost_workbook(uploaded, uploaded.name, effective_month)
+            except Exception as e:
+                st.error(f"解析失敗：{e}")
+                records, meta = [], {}
+            if records:
+                st.success(
+                    f"✅ 解析 {len(records)} 格成本"
+                    + (f"（{meta.get('clinic') or ''} {meta.get('as_of') or ''}）" if meta.get("as_of") else "")
+                )
+                _render_tcm_cost_meta(meta)
+                with st.expander("預覽（品項 × 廠牌，前 100 項）"):
+                    st.dataframe(pivot_costs(records).head(100), use_container_width=True, hide_index=True)
+                st.warning("⚠️ 確認匯入會 **DELETE 整張 tcm_concentrate_pricing 表 + 重新 INSERT**。")
+                if st.button(f"💾 確認以此檔覆蓋全表（{len(records)} 筆）", type="primary", key="tcm_cost_upload_save_btn"):
+                    try:
+                        n = _tcm_cost_overwrite(sb, records)
+                    except Exception as e:
+                        st.error(f"寫入失敗：{e}")
+                    else:
+                        st.session_state["tcm_cost_flash"] = {
+                            "msg": f"✅ 已以上傳檔覆蓋 {n} 筆成本（{uploaded.name}）", "meta": {},
+                        }
+                        st.rerun()
+
+    # ── 查成本（確認 廠牌 × 品項 → 成本 可辨識）──
+    q = st.text_input(
+        "🔍 查成本（輸入品名片段，查本系統 DB 副本；確認廠牌 × 品項對應）",
+        key="tcm_cost_query", placeholder="例：白虎、保和丸、特.、栝樓",
+    )
+    if q.strip():
+        try:
+            rows = (
+                sb.table("tcm_concentrate_pricing")
+                .select("category, product_name, vendor, price")
+                .ilike("product_name", f"%{q.strip()}%").limit(1000).execute().data
+            ) or []
         except Exception as e:
-            st.error(f"寫入失敗：{e}")
+            rows = []
+            st.error(f"查詢失敗：{e}")
+        if rows:
+            for r in rows:
+                r["price"] = int(float(r["price"])) if float(r["price"]).is_integer() else float(r["price"])
+            st.dataframe(pivot_costs(rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("查無符合品項")
 
 
 def _section_staff_salary():
@@ -4424,7 +4521,14 @@ def _import_capacity_quota(
 
 
 def _import_cash_records(sb, records: list[dict]):
-    """寫入 doctor_cash_visits（依 raw_row_hash UNIQUE 防重複）"""
+    """寫入 doctor_cash_visits（依 raw_row_hash UNIQUE 防重複）
+
+    v17：代煎費（decoction_fee）全批皆 0 時不送此欄 → migration_v16_to_v17 未跑也能匯入；
+    有非 0 代煎費而 DB 缺欄 → 報錯並提示跑 migration（PostgREST 批次 insert 要求各列欄位一致，
+    故整批一起決定要不要帶此欄）。
+    """
+    if not any(r.get("decoction_fee") for r in records):
+        records = [{k: v for k, v in r.items() if k != "decoction_fee"} for r in records]
     inserted = 0
     skipped = 0
     errors = []
@@ -4444,7 +4548,10 @@ def _import_cash_records(sb, records: list[dict]):
             inserted += new
             skipped += len(batch) - new
         except Exception as e:
-            errors.append(f"批次 {i}-{i + len(batch)}：{e}")
+            msg = str(e)
+            if "decoction_fee" in msg:
+                msg += "　→ 請先在 Supabase SQL Editor 執行 migration_v16_to_v17.sql（新增代煎費欄）"
+            errors.append(f"批次 {i}-{i + len(batch)}：{msg}")
         progress.progress(min((i + BATCH) / total, 1.0))
     progress.empty()
 
@@ -4796,10 +4903,11 @@ def page_salary():
             )
 
     with st.expander("💰 自費抽成各項目明細"):
+        from data_processor.salary import COMMISSION_LABEL
         rows = []
         for c in sorted(components, key=lambda x: (x.doctor_name, x.clinic_name)):
             row = {"診所": c.clinic_name, "醫師": c.doctor_name}
-            row.update(c.commission_breakdown)
+            row.update({COMMISSION_LABEL.get(k, k): v for k, v in c.commission_breakdown.items()})
             row["合計"] = c.commission_total
             rows.append(row)
         st.dataframe(
@@ -5051,6 +5159,18 @@ def _holiday_lines(c) -> list[str]:
     return L
 
 
+def _decoction_lines(cash_row: dict, bd: dict) -> list[str]:
+    """v17 代煎費：有金額才列一行「[金額 × 比例 = 獎金] 元」；預設 0%（院長 2026-12-01 不計獎金），
+    比例由實際抽成結果反推（醫師個別 override 改了比例也會正確顯示）。"""
+    rev = int(cash_row.get("decoction_fee", 0) or 0)
+    if not rev:
+        return []
+    com = int(bd.get("decoction_fee", 0) or 0)
+    pct = f"{com / rev:.0%}" if rev else "0%"
+    tail = "" if com else "（不計獎金）"
+    return [f"- 代煎費：[{rev:,} × {pct} = **{com:,}**] 元{tail}"]
+
+
 def _payslip_lines_dual(c, cash_row: dict, labor_ded: int = 0, nhi_ded: int = 0,
                         track_view: str = "full") -> list[str]:
     """新制薪資單段落（v15；各院獨立比較）。
@@ -5092,6 +5212,7 @@ def _payslip_lines_dual(c, cash_row: dict, labor_ded: int = 0, nhi_ded: int = 0,
         G.append(f"- 三伏(九)貼：[{lab_rev:,} × 10% = **{bd.get('lab', 0):,}**] 元")
     if other_rev:
         G.append(f"- 診斷書（其它）：[{other_rev:,} × 50% = **{bd.get('other', 0):,}**] 元")
+    G.extend(_decoction_lines(cash_row, bd))   # v17 代煎費（預設 0%，有金額才顯示）
     if c.acu_complex_mid_count or c.acu_complex_high_count:
         G.append(f"- 複針：[中 {c.acu_complex_mid_count} ×20 + 高 {c.acu_complex_high_count} ×40 = "
                  f"**{c.acu_complex_bonus:,}**] 元")
@@ -5127,6 +5248,8 @@ def _payslip_lines_dual(c, cash_row: dict, labor_ded: int = 0, nhi_ded: int = 0,
             L.append(f"- 三伏(九)貼：[{lab_rev:,} × {PERF_LAB_RATE:.0%} = **{c.perf_lab_bonus:,}**] 元")
         if other_rev:
             L.append(f"- 診斷書（其它）：[{other_rev:,} × {PERF_OTHER_RATE:.0%} = **{c.perf_other_bonus:,}**] 元")
+        if _rev(("decoction_fee",)):
+            L.append(f"- 代煎費：{_rev(('decoction_fee',)):,} 元（不計獎金）")
 
     L.extend(_holiday_lines(c))   # v16 國定假日薪資（有才出現）
     L.append("---")
@@ -5256,6 +5379,7 @@ def _payslip_lines(c, cash_lookup: dict, role_label: dict,
             f"- 三伏(九)貼（檢驗）：[{lab_revenue:,} × 10% = "
             f"**{lab_commission:,}**] 元"
         )
+    cash_lines.extend(_decoction_lines(cash_row, bd))   # v17 代煎費（預設 0%，有金額才顯示）
     if cash_lines:
         L.append(f"**自費抽成**（合計 **NT {c.commission_total:,} 元**）")
         L.extend(cash_lines)
@@ -7295,7 +7419,7 @@ def page_alliance_settlement():
             "資料來源": "tcm_concentrate_pricing",
             "範圍": "全表",
             "筆數": tcm_count,
-            "說明": "科中進貨價目（廠商品項 lookup）",
+            "說明": "科中成本表（廠商品項 lookup；price＝成本，調貨金額＝數量×成本）",
         },
         {
             "資料來源": "staff_salary_summary",
@@ -7311,8 +7435,8 @@ def page_alliance_settlement():
         warnings = []
         if isinstance(tcm_count, int) and tcm_count == 0:
             warnings.append(
-                "⚠️ **科中進貨價目表為空**：所有含廠商的科中品項都會列為未匹配。"
-                "請至「📥 本月資料匯入區 → 科中進貨價目表」上傳。"
+                "⚠️ **科中成本表為空**：所有含廠商的科中品項都會列為未匹配。"
+                "請至「📥 本月資料匯入區 → 科中成本表」按「從盤點系統更新」或上傳成本表。"
             )
         if isinstance(pp_count, int) and pp_count == 0:
             warnings.append(
@@ -7366,11 +7490,20 @@ def page_alliance_settlement():
 
         try:
             tcm_rows = _fetch_all(
-                "tcm_concentrate_pricing", "category, vendor, product_name, price"
+                "tcm_concentrate_pricing",
+                "category, vendor, product_name, price, source_filename",
             )
         except Exception as e:
-            st.warning(f"科中價目表讀取失敗（{e}）— 含廠商品項都會被列為未匹配")
+            st.warning(f"科中成本表讀取失敗（{e}）— 含廠商品項都會被列為未匹配")
             tcm_rows = []
+        # v17：成本表資料 金額＝數量×成本；舊版進價表資料仍 ×0.65/0.70（過渡期提醒）
+        from data_processor.tcm_cost import is_cost_basis
+        n_legacy = sum(1 for r in tcm_rows if not is_cost_basis(r.get("source_filename")))
+        if n_legacy:
+            st.warning(
+                f"⚠️ 科中表有 {n_legacy} 筆仍是**舊版進價表**資料（金額以 進價 × 0.65/0.70 計算）。"
+                "請至「📥 本月資料匯入區 → 科中成本表」按「從盤點系統更新」換成成本表（金額＝數量 × 成本）。"
+            )
         try:
             pp_rows = _fetch_all(
                 "product_pricing", "vendor, product_name, cost_price"
@@ -7445,11 +7578,11 @@ def page_alliance_settlement():
                 f"⚠️ 未匹配品項（{len(unmatched)} 筆，未計入金額）"
             ):
                 st.caption(
-                    "原因：該品項在「自費商品成本&售價」或「科中進貨價目表」中找不到對應"
+                    "原因：該品項在「自費商品成本&售價」或「科中成本表」中找不到對應"
                     "（已含字形變體統一如 瓜蔞/栝婁/栝簍→栝樓、別名、剝括號註記比對"
                     "如 砂仁→砂仁(不松科)、前 3/5 字模糊比對；剝註記或模糊比對有 2 個以上候選時"
                     "不自動帶入，候選列於「原因」欄供人工確認）。"
-                    "請至「本月資料匯入區 → 自費商品/科中進貨價目」上傳最新表，或"
+                    "請至「本月資料匯入區 → 自費商品成本&售價 / 科中成本表」更新最新表，或"
                     "確認品項命名一致。"
                 )
                 rows = [

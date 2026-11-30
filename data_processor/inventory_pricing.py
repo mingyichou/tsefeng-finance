@@ -11,8 +11,10 @@
      → 剝除標註後，到 product_pricing 中 vendor='水藥包' 區塊比對
        （第二個 sheet「自費藥粉&自費商品」的水藥包 vendor 區塊）
   1. 品項名含 (天一|港香蘭|莊松榮|科達|順天堂|仙豐) 之一（括號或 dash 接續）
-     → 走 tcm_concentrate_pricing：amount = qty × price × ratio
-       ratio = 0.65 (天一/港香蘭) 或 0.70 (莊松榮/科達/順天堂/仙豐)
+     → 走 tcm_concentrate_pricing：
+       v17 成本表資料（source_filename 含「成本表」，price＝成本＝進價×廠牌倍數，倍數已含 0.65/0.70 折數）
+         → amount = qty × price，ratio=None
+       舊版進價表資料 → amount = qty × price × ratio，ratio = 0.65 (天一/港香蘭) 或 0.70 (莊松榮/科達/順天堂/仙豐)
   2. 不含廠商 keyword
      → 走 product_pricing.cost_price (vendor 寬鬆比對)：amount = qty × cost_price
   3. 精確比對（含別名）失敗
@@ -32,7 +34,9 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-# 廠商關鍵字 → 比例
+from .tcm_cost import is_cost_basis
+
+# 廠商關鍵字 → 比例（僅舊版「進價表」資料用；v17 成本表已含折數，不再乘）
 BRAND_RATIO = {
     "天一": 0.65,
     "港香蘭": 0.65,
@@ -335,11 +339,21 @@ class PricedItem:
     item_clean: str               # 去除廠商註後的純品項
     qty: float
     vendor: str | None            # 解出的廠商；None=無
-    unit_price: float | None      # 單位進價
-    ratio: float | None           # 0.65/0.70/None
+    unit_price: float | None      # 單價：科中＝成本（v17）或舊版進價；自費＝cost_price
+    ratio: float | None           # 舊版進價表資料 0.65/0.70；成本表資料與自費商品 None
     amount: float | None          # qty × unit_price × (ratio or 1)
-    source: str                   # "科中複方"/"科中單方"/"自費"/"未匹配"
+    source: str                   # "科中複方(成本)"/"科中單方(進價×0.65)"/"自費"/"未匹配"
     note: str | None = None
+
+
+def _tcm_hit(tcm: dict, vendor: str, qty: float) -> tuple[float, float | None, float, str]:
+    """科中表命中 → (unit_price, ratio, amount, source)。
+    成本表資料：amount = qty × 成本；舊版進價表資料：amount = qty × 進價 × 0.65/0.70。"""
+    unit_price = float(tcm["price"])
+    if is_cost_basis(tcm.get("source_filename")):
+        return unit_price, None, round(qty * unit_price, 2), f"科中{tcm['category']}(成本)"
+    ratio = BRAND_RATIO[vendor]
+    return unit_price, ratio, round(qty * unit_price * ratio, 2), f"科中{tcm['category']}(進價×{ratio:g})"
 
 
 def _detect_brand(item_name: str) -> tuple[str | None, str]:
@@ -428,7 +442,8 @@ def compute_inventory_amounts(
 ) -> list[PricedItem]:
     """
     inventory_rows: list of inventory_transfer rows (transfer_month, from_clinic_id, to_clinic_id, item, qty)
-    tcm_pricing_rows: list of tcm_concentrate_pricing rows (category, vendor, product_name, price)
+    tcm_pricing_rows: list of tcm_concentrate_pricing rows (category, vendor, product_name, price,
+                      source_filename — 含「成本表」⇒ price 為成本，金額不再乘 0.65/0.70)
     product_pricing_rows: list of product_pricing rows (vendor, product_name, cost_price, ...)
 
     Returns: list[PricedItem]（順序同 inventory_rows）
@@ -536,10 +551,7 @@ def compute_inventory_amounts(
                         tried_alias = cand
                     break
             if tcm:
-                unit_price = float(tcm["price"])
-                ratio = BRAND_RATIO[vendor]
-                amount = round(qty * unit_price * ratio, 2)
-                source = f"科中{tcm['category']}"
+                unit_price, ratio, amount, source = _tcm_hit(tcm, vendor, qty)
                 if tried_alias:
                     note = f"別名命中：{clean} → {tried_alias}"
             else:
@@ -556,17 +568,11 @@ def compute_inventory_amounts(
                     )
                 if bhit:
                     tcm = tcm_idx[(v_key, bhit)]
-                    unit_price = float(tcm["price"])
-                    ratio = BRAND_RATIO[vendor]
-                    amount = round(qty * unit_price * ratio, 2)
-                    source = f"科中{tcm['category']}"
+                    unit_price, ratio, amount, source = _tcm_hit(tcm, vendor, qty)
                     note = f"剝註記命中：{clean} → {tcm['product_name']}"
                 elif hit:
                     tcm = tcm_idx[(v_key, hit)]
-                    unit_price = float(tcm["price"])
-                    ratio = BRAND_RATIO[vendor]
-                    amount = round(qty * unit_price * ratio, 2)
-                    source = f"科中{tcm['category']}"
+                    unit_price, ratio, amount, source = _tcm_hit(tcm, vendor, qty)
                     note = f"模糊命中(前{lv}字)：{clean} → {tcm['product_name']}"
                 elif cands:
                     source = "未匹配"
