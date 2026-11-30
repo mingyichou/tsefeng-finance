@@ -409,7 +409,7 @@ def fetch_cost_rows_from_inventory(
 
 
 def pivot_costs(records: list[dict]) -> pd.DataFrame:
-    """[{category, product_name, vendor, price}] → 品項 × 廠牌 寬表（預覽／查成本用）。"""
+    """[{category, product_name, vendor, price}] → 品項 × 廠牌 寬表（上傳預覽用）。"""
     if not records:
         return pd.DataFrame(columns=["類別", "品項"])
     df = pd.DataFrame(records)

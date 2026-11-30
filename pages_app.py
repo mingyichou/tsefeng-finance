@@ -2971,7 +2971,6 @@ def _section_tcm_cost_table():
     兩種來源，皆 DELETE 全表 + INSERT（tcm_concentrate_pricing.price ＝ 成本）：
       A. 🔄 從盤點系統更新：讀 tcm-inventory Supabase（secrets [tcm_inventory] url/secret_key）算成本 → 一鍵覆蓋，副本留在本系統
       B. 📤 上傳成本表 Excel（離線備援）：盤點系統匯出的「科中進貨成本價目&叫貨順序表_{診所}_{YYYYMMDD}.xlsx」→ 預覽 → 確認覆蓋
-    下方「🔍 查成本」直接查本系統 DB 副本，確認 廠牌 × 品項 → 成本 對得上。
     """
     from data_processor.tcm_cost import (
         fetch_cost_rows_from_inventory, parse_cost_workbook, pivot_costs,
@@ -3081,27 +3080,6 @@ def _section_tcm_cost_table():
                         }
                         st.rerun()
 
-    # ── 查成本（確認 廠牌 × 品項 → 成本 可辨識）──
-    q = st.text_input(
-        "🔍 查成本（輸入品名片段，查本系統 DB 副本；確認廠牌 × 品項對應）",
-        key="tcm_cost_query", placeholder="例：白虎、保和丸、特.、栝樓",
-    )
-    if q.strip():
-        try:
-            rows = (
-                sb.table("tcm_concentrate_pricing")
-                .select("category, product_name, vendor, price")
-                .ilike("product_name", f"%{q.strip()}%").limit(1000).execute().data
-            ) or []
-        except Exception as e:
-            rows = []
-            st.error(f"查詢失敗：{e}")
-        if rows:
-            for r in rows:
-                r["price"] = int(float(r["price"])) if float(r["price"]).is_integer() else float(r["price"])
-            st.dataframe(pivot_costs(rows), use_container_width=True, hide_index=True)
-        else:
-            st.caption("查無符合品項")
 
 
 def _section_staff_salary():
