@@ -8,16 +8,61 @@
   - inventory_transfer (2.7b) 一年一檔，按月區塊，雙欄向 (澤沛pay澤豐 / 澤豐pay澤沛)
 
 ⚠️ 調貨 amount 留 NULL，等 Sprint 2.8 product_pricing 表上線後由 trigger 帶入
+
+年度 sheet（v18，院長 2026-12-09 跨年度檢視）：
+  現金支出／合約支出／調貨整理 都是「同一年記在同一個 sheet」，115 年一個 sheet，
+  116 年會在同一檔新增第 2 個 sheet（如「116年支出明細」「116合約支出」「116調貨整理」）。
+  舊版只讀 sheet 0 → 新年度 sheet 永遠讀不到，且現金支出會把 115 sheet 的資料標成
+  UI 選的年份。自 v18 起**全部 sheet 都讀**：
+    - 合約／調貨：列本身帶民國年月（11601、11601調貨整理），sheet 名不影響。
+    - 現金支出：每個 sheet 的年份依序取 sheet 名開頭 3 碼（「116年支出明細」）
+      → R0C0 表頭（「116年」）→ 第 1 個 sheet 才允許退回 UI 預設年；其他沒年份的 sheet 略過。
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+from datetime import date
 from pathlib import Path
 from typing import IO
 
 import pandas as pd
+
+
+# ─── 年度 sheet 共用 ──────────────────────────────────────
+
+_SHEET_YEAR_RE = re.compile(r"^\s*(\d{3})(?!\d)")
+_HEADER_YEAR_RE = re.compile(r"^\s*(\d{3})\s*年")
+
+
+def read_all_sheets(file_obj: IO) -> dict[str, pd.DataFrame]:
+    """讀取檔內全部 sheet（header=None），保留原順序。"""
+    file_obj.seek(0)
+    return pd.read_excel(file_obj, sheet_name=None, header=None)
+
+
+def roc_year_of_sheet(sheet_name: str, df: pd.DataFrame | None = None) -> tuple[int | None, str]:
+    """判讀 sheet 的民國年 → (year, 來源)。
+
+    來源：'sheet名'（「115支出明細」「116年支出明細」開頭 3 碼）
+          'R0C0'（表頭左上「115年」）
+          ''    （判讀不到）
+    """
+    m = _SHEET_YEAR_RE.match(str(sheet_name))
+    if m and 100 <= int(m.group(1)) <= 130:
+        return int(m.group(1)), "sheet名"
+    if df is not None and df.shape[0] and df.shape[1]:
+        v = df.iloc[0, 0]
+        if pd.notna(v):
+            m = _HEADER_YEAR_RE.match(str(v))
+            if m and 100 <= int(m.group(1)) <= 130:
+                return int(m.group(1)), "R0C0"
+    return None, ""
+
+
+def current_roc_year() -> int:
+    return date.today().year - 1911
 
 
 # ─── 現金支出 ─────────────────────────────────────────────
@@ -109,18 +154,18 @@ def parse_cash_expense(
     file_obj: IO,
     source_filename: str,
     clinic_id: int,
-    roc_year: int = 115,
+    roc_year: int | None = None,
 ) -> list[dict]:
     """
-    解析現金支出 xlsx。
+    解析現金支出 xlsx（全部年度 sheet）。
 
-    結構：
-      R0: 表頭（C0=年, C2-3=描述+支出, 末欄=備註）
+    結構（每個 sheet）：
+      R0: 表頭（C0=「115年」, C2-3=描述+支出, 末欄=備註）
       R1-Rn: C0=月, C1=日(可能小數如 5.0), C2=描述, C3=金額, C末=備註(可選)
 
     Args:
-        roc_year: 民國年（檔名通常是「澤豐中醫診所現金支出.xlsx」沒帶年；
-                  預設 115，可由 UI 讓使用者選）
+        roc_year: 民國年**預設值**——只在 sheet 名與 R0C0 都判讀不到年份時用於第 1 個 sheet
+                  （None → 今年）。
 
     Returns:
         list[dict] 對應 cash_expense 表的 row
@@ -135,7 +180,7 @@ def parse_cash_expense_split(
     file_obj: IO,
     source_filename: str,
     clinic_id: int,
-    roc_year: int = 115,
+    roc_year: int | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """
     解析現金支出 xlsx，分流：
@@ -145,9 +190,60 @@ def parse_cash_expense_split(
     Returns:
         (cash_records, check_records)
     """
-    file_obj.seek(0)
-    df = pd.read_excel(file_obj, sheet_name=0, header=None)
+    cash, check, _meta = parse_cash_expense_split_ex(
+        file_obj, source_filename, clinic_id, roc_year=roc_year
+    )
+    return cash, check
 
+
+def parse_cash_expense_split_ex(
+    file_obj: IO,
+    source_filename: str,
+    clinic_id: int,
+    roc_year: int | None = None,
+) -> tuple[list[dict], list[dict], dict]:
+    """同 parse_cash_expense_split，另回傳 meta 供 UI 顯示每個 sheet 的年份判讀。
+
+    meta["sheets"] = [{sheet, roc_year, year_source('sheet名'/'R0C0'/'預設'/''),
+                       cash_rows, check_rows, skipped_reason}]
+    規則：年份 ← sheet 名開頭 3 碼 → R0C0「115年」→ 只有**第 1 個 sheet** 可退回 roc_year 預設
+          （None → 今年）；其他判讀不到年份的 sheet 一律略過（避免備註 sheet 被誤讀）。
+    """
+    fallback_year = roc_year if roc_year else current_roc_year()
+    cash_records: list[dict] = []
+    check_records: list[dict] = []
+    seen_check: set[tuple[str, str, str, int]] = set()
+    meta: dict = {"sheets": []}
+
+    for idx, (sheet_name, df) in enumerate(read_all_sheets(file_obj).items()):
+        year, source = roc_year_of_sheet(sheet_name, df)
+        info = {"sheet": sheet_name, "roc_year": year, "year_source": source,
+                "cash_rows": 0, "check_rows": 0, "skipped_reason": None}
+        if year is None:
+            if idx == 0:
+                year, info["roc_year"], info["year_source"] = fallback_year, fallback_year, "預設"
+            else:
+                info["skipped_reason"] = "sheet 名／表頭都沒有民國年，略過"
+                meta["sheets"].append(info)
+                continue
+        n_cash, n_check = _collect_cash_rows(
+            df, clinic_id, year, cash_records, check_records, seen_check
+        )
+        info["cash_rows"], info["check_rows"] = n_cash, n_check
+        meta["sheets"].append(info)
+
+    return cash_records, _merge_check_records(check_records), meta
+
+
+def _collect_cash_rows(
+    df: pd.DataFrame,
+    clinic_id: int,
+    roc_year: int,
+    cash_records: list[dict],
+    check_records: list[dict],
+    seen_check: set[tuple[str, str, str, int]],
+) -> tuple[int, int]:
+    """單一 sheet（一年）的逐列解析；回傳 (現金筆數, 支票筆數)。"""
     note_col = None
     if df.shape[0] > 0:
         for c in range(df.shape[1] - 1, -1, -1):
@@ -155,11 +251,11 @@ def parse_cash_expense_split(
             if pd.notna(v) and "備註" in str(v):
                 note_col = c
                 break
+    if df.shape[1] < 4:
+        return 0, 0
 
-    cash_records: list[dict] = []
-    check_records: list[dict] = []
-    seen_check: set[tuple[str, str, str, int]] = set()
-
+    n_cash = n_check = 0
+    ad_y = roc_year + 1911
     for r in range(1, df.shape[0]):
         month = _to_int(df.iloc[r, 0])
         day = _to_int(df.iloc[r, 1])
@@ -169,7 +265,6 @@ def parse_cash_expense_split(
             continue
         if not (1 <= month <= 12) or not (1 <= day <= 31):
             continue
-        ad_y = roc_year + 1911
         try:
             expense_date = f"{ad_y:04d}-{month:02d}-{day:02d}"
             pd.Timestamp(expense_date)
@@ -194,6 +289,7 @@ def parse_cash_expense_split(
                 "bank": bank,
                 "note": note_text,
             })
+            n_check += 1
         else:
             rec = {
                 "clinic_id": clinic_id,
@@ -205,8 +301,8 @@ def parse_cash_expense_split(
             }
             rec["raw_row_hash"] = _row_hash_cash(rec)
             cash_records.append(rec)
-
-    return cash_records, _merge_check_records(check_records)
+            n_cash += 1
+    return n_cash, n_check
 
 
 # ─── 合約支出（橫向月度表 → 長表）─────────────────────
@@ -234,10 +330,21 @@ def parse_contract_expense(
       1. 找所有看起來是月份的列（C0 形如 11501-11512 或 11401-11412）
       2. 由該列向上找最近一個「廠商表頭」列（含「簽口」/「叫貨」/「房租」等）
       3. 對每個 (月份, 廠商) cell 抓金額；月總欄略過
-    """
-    file_obj.seek(0)
-    df = pd.read_excel(file_obj, sheet_name=0, header=None)
 
+    v18：讀**全部 sheet**（116 年會新增「116合約支出」sheet）；月份列自帶民國年，
+    跨 sheet 以 (月份, 廠商) 去重（先出現者優先）。
+    """
+    records: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for _sheet_name, df in read_all_sheets(file_obj).items():
+        _collect_contract_rows(df, clinic_id, records, seen)
+    return records
+
+
+def _collect_contract_rows(
+    df: pd.DataFrame, clinic_id: int, records: list[dict], seen: set[tuple[str, str]]
+) -> None:
+    """單一 sheet 的橫向月度表 → 追加到 records。"""
     # 找出所有月份列（C0 像 11501）
     month_pattern = re.compile(r"^(\d{3})(\d{2})\.?\d*$")  # 11501 或 11501.0
     month_rows: list[tuple[int, str]] = []
@@ -288,8 +395,6 @@ def parse_contract_expense(
                 return vendors
         return None
 
-    records: list[dict] = []
-    seen: set[tuple[str, str]] = set()
     for row_idx, service_month in month_rows:
         vendor_map = find_vendor_header(row_idx)
         if not vendor_map:
@@ -319,8 +424,6 @@ def parse_contract_expense(
                 "amount": int(round(amount)),
                 "note": None,
             })
-
-    return records
 
 
 # ─── 支票支出 (check_expense) ───────────────────────────
@@ -377,12 +480,28 @@ def parse_check_expense(file_obj: IO, source_filename: str) -> list[dict]:
       3. 對每個資料列，掃所有 (廠商, 金額, 銀行) 三聯，若三者皆有效則收一筆
 
     院長指示：忽略「玉延/中延」的「延」字，按金額對帳即可。
-    """
-    file_obj.seek(0)
-    df = pd.read_excel(file_obj, sheet_name="支票支出表115", header=None)
 
+    v18：sheet 不再寫死「支票支出表115」——讀所有名稱符合「支票支出表NNN」的 sheet
+    （沒有符合的就讀第 1 個 sheet）；列本身帶民國年月。
+    （備註：UI 已改由「現金支出」描述「支票-」開頭自動分流，本函式僅保留備援。）
+    """
+    sheets = read_all_sheets(file_obj)
+    targets = [df for sn, df in sheets.items() if re.match(r"^\s*支票支出表\s*\d{3}", str(sn))]
+    if not targets and sheets:
+        targets = [next(iter(sheets.values()))]
+
+    records: list[dict] = []
+    seen: set[tuple[str, str, str, int]] = set()
+    for df in targets:
+        _collect_check_rows(df, records, seen)
+    return _merge_check_records(records)
+
+
+def _collect_check_rows(
+    df: pd.DataFrame, records: list[dict], seen: set[tuple[str, str, str, int]]
+) -> None:
     if df.shape[0] < 3:
-        return []
+        return
 
     # R1 找「廠商」欄；金額在 +1，銀行在 +2
     header = df.iloc[1]
@@ -392,8 +511,6 @@ def parse_check_expense(file_obj: IO, source_filename: str) -> list[dict]:
             vendor_cols.append(c)
 
     month_re = re.compile(r"^(\d{3})/(\d{1,2})$")
-    records: list[dict] = []
-    seen: set[tuple[str, str, str, int]] = set()
 
     for r in range(2, df.shape[0]):
         cell = df.iloc[r, 0]
@@ -432,8 +549,6 @@ def parse_check_expense(file_obj: IO, source_filename: str) -> list[dict]:
                 ),
             })
 
-    return _merge_check_records(records)
-
 
 # ─── 調貨整理 (inventory_transfer) ───────────────────────
 
@@ -466,10 +581,19 @@ def parse_inventory_transfer(
 
     Returns:
         list[dict] 對應 inventory_transfer 表（amount/unit_price 暫 None）
-    """
-    file_obj.seek(0)
-    df = pd.read_excel(file_obj, sheet_name=0, header=None)
 
+    v18：讀**全部 sheet**（116 年會新增「116調貨整理」sheet）；區塊標題自帶民國年月。
+    """
+    records: list[dict] = []
+    for _sheet_name, df in read_all_sheets(file_obj).items():
+        _collect_transfer_rows(df, clinic_zefeng_id, clinic_zepei_id, records)
+    return records
+
+
+def _collect_transfer_rows(
+    df: pd.DataFrame, clinic_zefeng_id: int, clinic_zepei_id: int, records: list[dict]
+) -> None:
+    """單一 sheet（多月區塊堆疊）→ 追加到 records。"""
     ncol = df.shape[1]
 
     def _clinic_of(text: str) -> int | None:
@@ -480,7 +604,6 @@ def parse_inventory_transfer(
             return clinic_zepei_id
         return None
 
-    records: list[dict] = []
     current_month: str | None = None
     # 每月區塊的欄位群組：list of (item_col, qty_col, from_id, to_id)
     # 由「pay」表頭列動態偵測，不寫死欄號（檔案排版曾為 C0/C1 + C4/C5，
@@ -537,5 +660,3 @@ def parse_inventory_transfer(
                     "unit_price": None,
                     "amount": None,
                 })
-
-    return records

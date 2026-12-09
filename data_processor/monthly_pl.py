@@ -124,27 +124,45 @@ def _is_internal_account(counterparty: str, accounts: list[str]) -> bool:
     return False
 
 
+def _nearest_year_month(mo: int, fallback: str | None) -> str:
+    """只有月份沒有年份時，挑離 fallback（ISO 月份；通常是服務月的前一月）最近的那一年。
+    例：fallback=2026-12（2027-01 結算 12 月）、備註「沛12月」→ 2026-12；
+        fallback=2027-01、備註「沛1月」→ 2027-01。沒有 fallback → 以今天為基準。"""
+    from datetime import date as _date
+    if fallback and len(fallback) >= 7:
+        fy, fm = int(fallback[:4]), int(fallback[5:7])
+    else:
+        today = _date.today()
+        fy, fm = today.year, today.month
+    base = fy * 12 + fm
+    best_y = min((fy - 1, fy, fy + 1), key=lambda y: abs((y * 12 + mo) - base))
+    return f"{best_y:04d}-{mo:02d}-01"
+
+
 def _extract_attr_month_from_desc(desc: str, fallback: str | None = None) -> str | None:
     """
     從 manual_annotation.description 或 csv note 抓「11502 / 11504 / 沛N月」格式
     並轉成 ISO 月份字串（"2026-02-01"）。抓不到回 fallback。
+
+    年份（v18 跨年度修正，2026-12-09）：
+      - 「11502」「11612」帶民國年 → 直接換算（舊版把年份寫死 2026，116 年起會全部標錯年；
+        且舊正規式 11(\\d{2}) 對「11502」會抓到「50」而根本比不到）。
+      - 「沛N月」「N月」只有月份 → 取離 fallback 最近的那一年（跨年 1 月結算 12 月 → 前一年）。
     """
     if not desc:
         return fallback
     import re
     s = _normalize(desc)
-    # 「11502」「11504」格式（民國年+月）
-    m = re.search(r"11(\d{2})", s)
+    # 「11502」「11612」格式（民國 3 碼年 + 2 碼月；前後不能再接數字，避免抓到金額）
+    m = re.search(r"(?<!\d)(1[0-3]\d)(0[1-9]|1[0-2])(?!\d)", s)
     if m:
-        mo = int(m.group(1))
-        if 1 <= mo <= 12:
-            return f"2026-{mo:02d}-01"
-    # 「沛 N 月」「N 月」格式 — 推測為民國 115 年
+        return f"{int(m.group(1)) + 1911:04d}-{int(m.group(2)):02d}-01"
+    # 「沛 N 月」「N 月」格式 — 年份取離 fallback 最近者
     m = re.search(r"(?:沛|澤沛)?\s*(\d{1,2})\s*月", s)
     if m:
         mo = int(m.group(1))
         if 1 <= mo <= 12:
-            return f"2026-{mo:02d}-01"
+            return _nearest_year_month(mo, fallback)
     return fallback
 
 

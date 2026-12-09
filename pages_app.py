@@ -1953,6 +1953,11 @@ def page_import():
 
     st.divider()
 
+    # ─── 澤豐中醫水煎藥材費用統計表（v18；金流結算 豐PAY沛）───
+    _section_decoction_expense()
+
+    st.divider()
+
     # ─── 自費商品成本&售價 ─────────────────────────
     _section_self_pay_pricing()
 
@@ -2574,13 +2579,15 @@ def _section_cash_visits():
 
 def _section_cash_expense():
     """現金支出 + 自動分流支票（描述「支票-」開頭歸 check_expense）"""
-    from data_processor.expenses import parse_cash_expense_split
+    from data_processor.expenses import parse_cash_expense_split_ex, current_roc_year
 
     st.subheader("💵 現金支出（含支票自動分流）")
     st.caption(
         "檔名範例：『澤豐/澤沛中醫診所現金支出.xlsx』。"
         "檔內描述以「支票-XXX(銀行)」開頭的列會自動分流到 check_expense 表，"
         "其他歸 cash_expense。**不需另外上傳支票檔。**"
+        "檔內**全部年度 sheet** 都會讀（115／116 各一個 sheet），"
+        "每個 sheet 的年份依 sheet 名開頭或表頭左上「NNN年」判讀。"
     )
 
     st.info(
@@ -2595,8 +2602,10 @@ def _section_cash_expense():
         clinic_choice = st.radio("診所", ["澤豐", "澤沛"], key="cash_exp_clinic")
     with col2:
         roc_year = st.number_input(
-            "民國年", min_value=110, max_value=130, value=115, step=1,
+            "民國年（備用）", min_value=110, max_value=130,
+            value=current_roc_year(), step=1,
             key="cash_exp_year",
+            help="只在 sheet 名與表頭都判讀不到年份時，套用到第 1 個 sheet；正常檔案不會用到。",
         )
     with col3:
         uploaded = st.file_uploader(
@@ -2617,12 +2626,32 @@ def _section_cash_expense():
     clinic_id = clinic_resp.data[0]["id"]
 
     try:
-        cash_records, check_records = parse_cash_expense_split(
+        cash_records, check_records, sheet_meta = parse_cash_expense_split_ex(
             uploaded, uploaded.name, clinic_id, roc_year=int(roc_year)
         )
     except Exception as e:
         st.error(f"解析失敗：{e}")
         return
+
+    # 每個 sheet 的年份判讀（v18：跨年度多 sheet）
+    sheet_rows = [
+        {
+            "sheet": s["sheet"],
+            "民國年": s["roc_year"] or "—",
+            "年份來源": s["year_source"] or "—",
+            "現金筆數": s["cash_rows"],
+            "支票筆數": s["check_rows"],
+            "狀態": s["skipped_reason"] or "已解析",
+        }
+        for s in sheet_meta["sheets"]
+    ]
+    st.markdown("**檔內 sheet 判讀：**")
+    st.dataframe(pd.DataFrame(sheet_rows), use_container_width=True, hide_index=True)
+    if any(s["year_source"] == "預設" for s in sheet_meta["sheets"]):
+        st.warning(
+            "⚠️ 第 1 個 sheet 判讀不到年份，已套用上方「民國年（備用）」。"
+            "建議把 sheet 名改成「NNN年支出明細」或表頭左上填「NNN年」，避免標錯年。"
+        )
 
     if not (cash_records or check_records):
         st.warning("無可匯入的資料")
@@ -2737,6 +2766,7 @@ def _section_contract_expense():
     st.caption(
         "檔名範例：『澤豐/澤沛中醫診所合約支出.xlsx』。系統把橫表轉成"
         "(月份 × 廠商) 的長表逐筆寫入 contract_expense。"
+        "檔內**全部年度 sheet**（115合約支出／116合約支出…）都會讀，月份列自帶民國年。"
     )
 
     st.info(
@@ -3933,6 +3963,7 @@ def _section_inventory_transfer():
     st.caption(
         "檔名範例：『澤豐中醫診所調貨整理.xlsx』。系統解析每月區塊的雙欄向"
         "（澤沛 pay 澤豐 / 澤豐 pay 澤沛）。"
+        "檔內**全部年度 sheet**（115調貨整理／116調貨整理…）都會讀，區塊標題自帶民國年月。"
         "金額在「金流結算」頁即時試算。"
         "⚠️ 採全月覆蓋：上傳後，檔案內出現的每個月份會先清空再寫入，"
         "同月有品項改動或刪除時請整月重傳。"
@@ -4030,6 +4061,127 @@ def _section_inventory_transfer():
             st.balloons()
         except Exception as e:
             st.error(f"寫入失敗：{e}")
+
+
+def _section_decoction_expense():
+    """澤豐中醫水煎藥材費用統計表（v18，院長 2026-12-09）
+    澤豐請澤沛煎煮患者客製水藥並寄送 → 藥材費＋代煎費＋運費 由澤豐支付澤沛（金流結算 豐PAY沛）。"""
+    from data_processor.decoction_expense import parse_decoction_expense
+
+    st.subheader("🍵 澤豐中醫水煎藥材費用統計表（年度檔，多 sheet）")
+    st.caption(
+        "檔名範例：『@澤豐中醫水煎藥材費用統計表.xlsx』（澤沛櫃台維護）。"
+        "澤豐請澤沛煎煮患者客製水藥並寄送所產生的 **藥材費＋代煎費＋運費**，由澤豐支付澤沛，"
+        "依日期所屬月份納入「🤝 澤豐澤沛金流結算」的 **豐PAY沛**。"
+        "檔內**全部年度 sheet**（115／116…）都會讀；「月總結」列只用來對帳、不會重複計入；"
+        "金額空白的列略過。⚠️ 採全月覆蓋：檔內出現的每個月份先清空再寫入，改動後整檔重傳即可。"
+    )
+    uploaded = st.file_uploader(
+        "上傳 澤豐中醫水煎藥材費用統計表 xlsx",
+        type=["xlsx"], key="decoction_exp_uploader",
+    )
+    if not uploaded:
+        return
+
+    sb = get_authed_client()
+    clinics = {
+        c["short_name"]: c["id"]
+        for c in sb.table("clinics").select("id, short_name").execute().data
+    }
+    fz_id = clinics.get("澤豐")
+    fp_id = clinics.get("澤沛")
+    if not (fz_id and fp_id):
+        st.error("找不到澤豐/澤沛診所")
+        return
+
+    try:
+        records, meta = parse_decoction_expense(
+            uploaded, uploaded.name, payer_clinic_id=fz_id, payee_clinic_id=fp_id,
+        )
+    except Exception as e:
+        st.error(f"解析失敗：{e}")
+        return
+
+    sheet_rows = [
+        {
+            "sheet": s["sheet"],
+            "民國年": s["roc_year"] or "—",
+            "筆數": s["rows"],
+            "狀態": s["skipped_reason"] or "已解析",
+        }
+        for s in meta["sheets"]
+    ]
+    st.markdown("**檔內 sheet 判讀：**")
+    st.dataframe(pd.DataFrame(sheet_rows), use_container_width=True, hide_index=True)
+
+    if not records:
+        st.warning("無可匯入的資料")
+        return
+
+    st.success(f"✅ 解析 {len(records)} 筆（澤豐 → 澤沛 應付）")
+    by_month = pd.DataFrame([
+        {"月份": m[:7], "筆數": v["count"], "合計": v["total"]}
+        for m, v in meta["by_month"].items()
+    ])
+    st.markdown("**按月份彙總（＝金流結算 豐PAY沛「水煎藥材費用」）：**")
+    st.dataframe(by_month, use_container_width=True, hide_index=True)
+
+    if meta["subtotal_diff"]:
+        lines = "\n".join(
+            f"- {d['month'][:7]}：檔內月總結 {d['file_subtotal']:,}，逐筆加總 {d['parsed_total']:,}"
+            f"（{d['sheet']} 第 {d['row']} 列）"
+            for d in meta["subtotal_diff"]
+        )
+        st.warning(
+            "⚠️ 檔內「月總結」與逐筆加總不符（以逐筆為準匯入，請回 Excel 核對）：\n\n" + lines
+        )
+    if meta["no_amount"]:
+        lines = "\n".join(
+            f"- {d['date']} {d['name']}（{d['sheet']} 第 {d['row']} 列）" for d in meta["no_amount"]
+        )
+        st.info("ℹ️ 以下列金額空白，已略過（補上金額後整檔重傳即可）：\n\n" + lines)
+    if meta["year_mismatch"]:
+        lines = "\n".join(
+            f"- {d['date']} {d['name']}（{d['sheet']} 第 {d['row']} 列）" for d in meta["year_mismatch"]
+        )
+        st.warning(
+            "⚠️ 以下列的日期年份與 sheet 名稱的年份不同（照儲存格日期匯入，請確認是否打錯年）：\n\n"
+            + lines
+        )
+
+    df = pd.DataFrame(records)
+    with st.expander("逐筆預覽"):
+        st.dataframe(
+            df[["expense_date", "patient_name", "amount", "settle_month"]],
+            use_container_width=True, height=300, hide_index=True,
+        )
+
+    months = sorted(meta["by_month"])
+    st.warning(
+        f"⚠️ 確認匯入會**整月覆蓋** decoction_expense："
+        f"{months[0][:7]} ~ {months[-1][:7]}（共 {len(months)} 個月，檔內出現的月份先刪再寫）。"
+    )
+    if st.button(
+        f"💾 確認匯入水煎藥材費用（{len(records)} 筆）",
+        type="primary", key="decoction_exp_save",
+    ):
+        try:
+            (sb.table("decoction_expense").delete()
+             .in_("settle_month", months)
+             .eq("payer_clinic_id", fz_id).eq("payee_clinic_id", fp_id)
+             .execute())
+            for i in range(0, len(records), 500):
+                sb.table("decoction_expense").insert(records[i:i + 500]).execute()
+            st.success(
+                f"✅ 全月覆蓋寫入 {len(records)} 筆"
+                f"（涵蓋 {len(months)} 個月：{months[0][:7]}~{months[-1][:7]}，已清除這些月份的舊資料）"
+            )
+            st.balloons()
+        except Exception as e:
+            msg = f"寫入失敗：{e}"
+            if "decoction_expense" in str(e):
+                msg += "\n\n👉 請先在 Supabase SQL Editor 執行 migration_v17_to_v18.sql（建立 decoction_expense 表）。"
+            st.error(msg)
 
 
 def _section_outpatient_report():
@@ -7299,7 +7451,7 @@ def page_alliance_settlement():
     """
     澤豐澤沛金流結算頁（試算插件，不影響月度 P&L）
 
-    結算 = 商品調貨試算 + 員工跨代付薪資 + 醫師跨支援薪資
+    結算 = 商品調貨試算 + 水煎藥材費用（v18）+ 員工跨代付薪資 + 醫師跨支援薪資
     淨額 > 0 → 沛 應付 豐；淨額 < 0 → 豐 應付 沛
 
     P.S. 實際 x6（豐沛金流）認列仍以中信收付為主，本頁僅供院方安排
@@ -7308,11 +7460,12 @@ def page_alliance_settlement():
     from data_processor.inventory_pricing import (
         compute_inventory_amounts, summarize,
     )
+    from data_processor.decoction_expense import summarize_decoction
     from data_processor.salary import run_salary_calculation
 
     st.title("🤝 澤豐澤沛金流結算")
     st.info(
-        "ℹ️ **試算插件，不影響月度 P&L**。本頁將商品調貨、員工跨代付、"
+        "ℹ️ **試算插件，不影響月度 P&L**。本頁將商品調貨、水煎藥材費用、員工跨代付、"
         "醫師跨支援的金流彙總成淨額，作為每月實際匯款的依據。"
         "實際 x6（豐沛金流）認列仍以中信收付為基準。"
     )
@@ -7350,6 +7503,12 @@ def page_alliance_settlement():
             months_set.add(r["service_month"])
     except Exception:
         pass
+    try:
+        for r in (sb.table("decoction_expense")
+                    .select("settle_month").execute().data or []):
+            months_set.add(r["settle_month"])
+    except Exception:
+        pass  # v18 migration 未跑時表不存在
     months_sorted = sorted(_filter_min_month(months_set), reverse=True)
     if not months_sorted:
         st.warning("⚠️ 尚無資料可結算")
@@ -7379,6 +7538,7 @@ def page_alliance_settlement():
     pp_count = _safe_count("product_pricing")
     tcm_count = _safe_count("tcm_concentrate_pricing")
     ss_count = _safe_count("staff_salary_summary", service_month=service_month)
+    dec_count = _safe_count("decoction_expense", settle_month=service_month)
 
     diag_rows = [
         {
@@ -7404,6 +7564,12 @@ def page_alliance_settlement():
             "範圍": f"{service_month[:7]}",
             "筆數": ss_count,
             "說明": "員工薪資（含跨代付）",
+        },
+        {
+            "資料來源": "decoction_expense",
+            "範圍": f"{service_month[:7]}",
+            "筆數": dec_count,
+            "說明": "水煎藥材費用（澤豐客製水藥；澤豐付澤沛 → 豐PAY沛）",
         },
     ]
     with st.expander("🩺 DB 健康診斷（先看這個）", expanded=False):
@@ -7576,6 +7742,50 @@ def page_alliance_settlement():
                 )
 
     # ─────────────────────────────────────────────
+    # 1b. 水煎藥材費用（v18）：澤豐請澤沛煎煮客製水藥 → 藥材＋代煎費＋運費 澤豐付澤沛
+    # ─────────────────────────────────────────────
+    st.divider()
+    st.subheader("🍵 水煎藥材費用（澤豐客製水藥）")
+    st.caption(
+        "來源：decoction_expense（匯入區「澤豐中醫水煎藥材費用統計表」）。"
+        "澤豐請澤沛煎煮患者客製水藥並寄送所產生的藥材費＋代煎費＋運費，由澤豐支付澤沛 → 豐PAY沛。"
+    )
+    try:
+        dec_rows = (
+            sb.table("decoction_expense")
+            .select("expense_date, patient_name, amount, payer_clinic_id, payee_clinic_id, note")
+            .eq("settle_month", service_month)
+            .order("expense_date")
+            .execute().data
+        ) or []
+    except Exception as e:
+        st.warning(
+            f"水煎藥材費用讀取失敗（{e!s:.80}）— 若尚未執行 migration_v17_to_v18.sql，"
+            "請先建立 decoction_expense 表。"
+        )
+        dec_rows = []
+    dec_sum = summarize_decoction(dec_rows, fz_id, fp_id)
+    decoction_pei_to_feng = float(dec_sum["pei_to_feng"])
+    decoction_feng_to_pei = float(dec_sum["feng_to_pei"])
+
+    cols = st.columns(2)
+    with cols[0]:
+        st.metric("沛PAY豐 水煎藥材", f"${decoction_pei_to_feng:,.0f}")
+    with cols[1]:
+        st.metric("豐PAY沛 水煎藥材", f"${decoction_feng_to_pei:,.0f}")
+    if dec_sum["detail"]:
+        with st.expander(f"🍵 水煎藥材費用明細（{len(dec_sum['detail'])} 筆）"):
+            st.dataframe(
+                pd.DataFrame(dec_sum["detail"]),
+                use_container_width=True, hide_index=True,
+            )
+    else:
+        st.caption(
+            f"⚠️ {service_month[:7]} 無水煎藥材費用資料"
+            "（若當月有請澤沛煎藥，請至「本月資料匯入區 → 澤豐中醫水煎藥材費用統計表」上傳）"
+        )
+
+    # ─────────────────────────────────────────────
     # 2. 員工跨代付薪資
     # ─────────────────────────────────────────────
     st.divider()
@@ -7696,10 +7906,12 @@ def page_alliance_settlement():
     st.subheader("📊 結算總覽")
 
     pei_to_feng_total = (
-        product_pei_to_feng + staff_pei_to_feng + doctor_pei_to_feng
+        product_pei_to_feng + decoction_pei_to_feng
+        + staff_pei_to_feng + doctor_pei_to_feng
     )
     feng_to_pei_total = (
-        product_feng_to_pei + staff_feng_to_pei + doctor_feng_to_pei
+        product_feng_to_pei + decoction_feng_to_pei
+        + staff_feng_to_pei + doctor_feng_to_pei
     )
     net = pei_to_feng_total - feng_to_pei_total
 
@@ -7708,6 +7920,11 @@ def page_alliance_settlement():
             "類別": "商品調貨",
             "沛PAY豐": product_pei_to_feng,
             "豐PAY沛": product_feng_to_pei,
+        },
+        {
+            "類別": "水煎藥材費用（客製水藥）",
+            "沛PAY豐": decoction_pei_to_feng,
+            "豐PAY沛": decoction_feng_to_pei,
         },
         {
             "類別": "員工跨代付",
