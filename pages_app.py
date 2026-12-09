@@ -2579,7 +2579,7 @@ def _section_cash_visits():
 
 def _section_cash_expense():
     """現金支出 + 自動分流支票（描述「支票-」開頭歸 check_expense）"""
-    from data_processor.expenses import parse_cash_expense_split_ex, current_roc_year
+    from data_processor.expenses import parse_cash_expense_split_ex
 
     st.subheader("💵 現金支出（含支票自動分流）")
     st.caption(
@@ -2587,7 +2587,8 @@ def _section_cash_expense():
         "檔內描述以「支票-XXX(銀行)」開頭的列會自動分流到 check_expense 表，"
         "其他歸 cash_expense。**不需另外上傳支票檔。**"
         "檔內**全部年度 sheet** 都會讀（115／116 各一個 sheet），"
-        "每個 sheet 的年份依 sheet 名開頭或表頭左上「NNN年」判讀。"
+        "每個 sheet 的年份依 sheet 名開頭「NNN」或表頭左上「NNN年」判讀；"
+        "兩者都沒有的 sheet 會略過（不猜年份）。"
     )
 
     st.info(
@@ -2597,17 +2598,10 @@ def _section_cash_expense():
         "（顯示於月度實帳金流分析的「x5 澤沛現金結算明細」），不會重複計入合計。"
     )
 
-    col1, col2, col3 = st.columns([1, 1, 3])
+    col1, col2 = st.columns([1, 4])
     with col1:
         clinic_choice = st.radio("診所", ["澤豐", "澤沛"], key="cash_exp_clinic")
     with col2:
-        roc_year = st.number_input(
-            "民國年（備用）", min_value=110, max_value=130,
-            value=current_roc_year(), step=1,
-            key="cash_exp_year",
-            help="只在 sheet 名與表頭都判讀不到年份時，套用到第 1 個 sheet；正常檔案不會用到。",
-        )
-    with col3:
         uploaded = st.file_uploader(
             f"上傳 {clinic_choice} 現金支出 xlsx",
             type=["xlsx"],
@@ -2627,7 +2621,7 @@ def _section_cash_expense():
 
     try:
         cash_records, check_records, sheet_meta = parse_cash_expense_split_ex(
-            uploaded, uploaded.name, clinic_id, roc_year=int(roc_year)
+            uploaded, uploaded.name, clinic_id
         )
     except Exception as e:
         st.error(f"解析失敗：{e}")
@@ -2647,11 +2641,14 @@ def _section_cash_expense():
     ]
     st.markdown("**檔內 sheet 判讀：**")
     st.dataframe(pd.DataFrame(sheet_rows), use_container_width=True, hide_index=True)
-    if any(s["year_source"] == "預設" for s in sheet_meta["sheets"]):
-        st.warning(
-            "⚠️ 第 1 個 sheet 判讀不到年份，已套用上方「民國年（備用）」。"
-            "建議把 sheet 名改成「NNN年支出明細」或表頭左上填「NNN年」，避免標錯年。"
+    parsed_sheets = [s for s in sheet_meta["sheets"] if not s["skipped_reason"]]
+    if not parsed_sheets:
+        st.error(
+            "❌ 檔內沒有任何 sheet 判讀得到民國年，全部略過。"
+            "請把 sheet 名改成「NNN年支出明細」（如「116年支出明細」）"
+            "或在表頭左上填「NNN年」後重傳。"
         )
+        return
 
     if not (cash_records or check_records):
         st.warning("無可匯入的資料")

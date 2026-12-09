@@ -16,7 +16,7 @@
   UI 選的年份。自 v18 起**全部 sheet 都讀**：
     - 合約／調貨：列本身帶民國年月（11601、11601調貨整理），sheet 名不影響。
     - 現金支出：每個 sheet 的年份依序取 sheet 名開頭 3 碼（「116年支出明細」）
-      → R0C0 表頭（「116年」）→ 第 1 個 sheet 才允許退回 UI 預設年；其他沒年份的 sheet 略過。
+      → R0C0 表頭（「116年」）；判讀不到年份的 sheet 一律略過（UI 已拿掉民國年選項，不猜年）。
 """
 
 from __future__ import annotations
@@ -164,8 +164,8 @@ def parse_cash_expense(
       R1-Rn: C0=月, C1=日(可能小數如 5.0), C2=描述, C3=金額, C末=備註(可選)
 
     Args:
-        roc_year: 民國年**預設值**——只在 sheet 名與 R0C0 都判讀不到年份時用於第 1 個 sheet
-                  （None → 今年）。
+        roc_year: 民國年**預設值**——只在 sheet 名與 R0C0 都判讀不到年份時用於第 1 個 sheet；
+                  None（UI 預設）→ 判讀不到年份的 sheet 一律略過，不猜年。
 
     Returns:
         list[dict] 對應 cash_expense 表的 row
@@ -206,10 +206,11 @@ def parse_cash_expense_split_ex(
 
     meta["sheets"] = [{sheet, roc_year, year_source('sheet名'/'R0C0'/'預設'/''),
                        cash_rows, check_rows, skipped_reason}]
-    規則：年份 ← sheet 名開頭 3 碼 → R0C0「115年」→ 只有**第 1 個 sheet** 可退回 roc_year 預設
-          （None → 今年）；其他判讀不到年份的 sheet 一律略過（避免備註 sheet 被誤讀）。
+    規則：年份 ← sheet 名開頭 3 碼 → R0C0「115年」。判讀不到年份的 sheet **一律略過**
+          （避免備註 sheet 被誤讀、也不猜年份）；只有呼叫端明確給 roc_year 時，
+          第 1 個 sheet 才允許退回該預設年（UI 自 v18.1 起已不提供年份選項，不會傳）。
     """
-    fallback_year = roc_year if roc_year else current_roc_year()
+    fallback_year = roc_year
     cash_records: list[dict] = []
     check_records: list[dict] = []
     seen_check: set[tuple[str, str, str, int]] = set()
@@ -220,10 +221,13 @@ def parse_cash_expense_split_ex(
         info = {"sheet": sheet_name, "roc_year": year, "year_source": source,
                 "cash_rows": 0, "check_rows": 0, "skipped_reason": None}
         if year is None:
-            if idx == 0:
+            if idx == 0 and fallback_year:
                 year, info["roc_year"], info["year_source"] = fallback_year, fallback_year, "預設"
             else:
-                info["skipped_reason"] = "sheet 名／表頭都沒有民國年，略過"
+                info["skipped_reason"] = (
+                    "sheet 名／表頭都沒有民國年，略過"
+                    "（請把 sheet 名改成「NNN年支出明細」或表頭左上填「NNN年」）"
+                )
                 meta["sheets"].append(info)
                 continue
         n_cash, n_check = _collect_cash_rows(
