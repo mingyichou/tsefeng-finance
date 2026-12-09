@@ -2692,10 +2692,17 @@ def _section_cash_expense():
     cover_months = sorted({r["accrual_month"] for r in cash_records}) if cash_records else []
     cover_chk_months = sorted({r["issue_month"] for r in check_records}) if check_records else []
     if cover_months:
+        by_year: dict[str, int] = {}
+        for m in cover_months:
+            by_year[m[:4]] = by_year.get(m[:4], 0) + 1
+        years_txt = "、".join(
+            f"民國 {int(y) - 1911} 年 {n} 個月" for y, n in sorted(by_year.items())
+        )
         st.warning(
             f"⚠️ 確認匯入會**整月覆蓋** {clinic_choice} 診所 cash_expense："
-            f"{cover_months[0][:7]} ~ {cover_months[-1][:7]}（共 {len(cover_months)} 個月）。"
-            f"原資料會先全部刪除再寫入，確保描述異動 / 支票分流變更都能完整反映。"
+            f"{cover_months[0][:7]} ~ {cover_months[-1][:7]}，共 {len(cover_months)} 個月（{years_txt}）。"
+            f"只清除**檔內實際出現的這些月份**再寫入（確保描述異動 / 支票分流變更完整反映）；"
+            f"檔內沒有的月份或年度一律不動。"
         )
 
     if st.button(
@@ -2704,14 +2711,15 @@ def _section_cash_expense():
         key=f"cash_exp_save_{clinic_choice}",
     ):
         try:
-            # ─── cash_expense 整月覆蓋：DELETE 涵蓋月份 → INSERT 新 records ───
+            # ─── cash_expense 整月覆蓋：DELETE 檔內出現的月份 → INSERT 新 records ───
+            # ⚠️ 只刪 in_(檔內月份)，不用 gte/lte 區間：檔內月份不連續時（如只有 115、117 兩個
+            # 年度 sheet）區間刪法會把中間整年清掉（院長 2026-12-10 檢視）。
             cleaned_cash = 0
             if cover_months:
                 del_resp = (
                     sb.table("cash_expense").delete()
                     .eq("clinic_id", clinic_id)
-                    .gte("accrual_month", cover_months[0])
-                    .lte("accrual_month", cover_months[-1])
+                    .in_("accrual_month", cover_months)
                     .execute()
                 )
                 cleaned_cash = len(del_resp.data or [])
@@ -2725,8 +2733,7 @@ def _section_cash_expense():
                 old_chk = (
                     sb.table("check_expense")
                     .select("id, issue_month, vendor, bank")
-                    .gte("issue_month", cover_chk_months[0])
-                    .lte("issue_month", cover_chk_months[-1])
+                    .in_("issue_month", cover_chk_months)
                     .execute().data
                 )
                 stale_chk_ids = [
