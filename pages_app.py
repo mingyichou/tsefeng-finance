@@ -323,6 +323,112 @@ def page_dashboard():
                     ).properties(title=c_short, height=340)
                     st.altair_chart(sub_chart, use_container_width=True)
 
+    # ─── 初診回診率比較（醫師初診追蹤；v19）───
+    st.divider()
+    st.subheader("🔁 初診回診率比較（各醫師）")
+    st.caption(
+        "來源：匯入區「醫師初診追蹤」（醫資系統病患關懷追蹤名冊）。每位醫師兩柱："
+        "左柱＝初診人數，右柱＝初診回診人數（＝初診 − 應回診未回診），右柱上方標回診率。"
+        "預設顯示最新一個已上傳的月份；上方「診所」篩選同樣適用。"
+    )
+    try:
+        fv_rows = sb.table("doctor_first_visit_followup").select("*").execute().data
+    except Exception as e:
+        fv_rows = None
+        if "doctor_first_visit_followup" in str(e):
+            st.info(
+                "尚未建立 doctor_first_visit_followup 表"
+                "（請先在 Supabase SQL Editor 執行 migration_v18_to_v19.sql）"
+            )
+        else:
+            st.warning(f"初診追蹤資料讀取失敗：{e!s:.120}")
+    if fv_rows is not None:
+        fv_df = pd.DataFrame(fv_rows)
+        if not fv_df.empty:
+            fv_df = fv_df[fv_df["service_month"] >= MIN_SERVICE_MONTH].copy()
+            if clinic_filter != "全部":
+                cid = next(c["id"] for c in clinics_data if c["short_name"] == clinic_filter)
+                fv_df = fv_df[fv_df["clinic_id"] == cid]
+        if fv_df.empty:
+            st.info("尚無醫師初診追蹤資料（請至「本月資料匯入區 → 醫師初診追蹤」上傳）")
+        else:
+            fv_months = sorted(fv_df["service_month"].unique(), reverse=True)
+            sel_fv_month = st.selectbox(
+                "初診回診率 — 月份", options=fv_months, index=0,
+                format_func=lambda d: d[:7], key="dash_fv_month",
+            )
+            sub = fv_df[fv_df["service_month"] == sel_fv_month].copy()
+            for col in ("first_visit_total", "not_returned"):
+                sub[col] = pd.to_numeric(sub[col], errors="coerce").fillna(0).astype(int)
+            sub["returned"] = sub["first_visit_total"] - sub["not_returned"]
+            sub["診所"] = sub["clinic_id"].map(cid_to_short).fillna("?")
+            sub["醫師名"] = sub["doctor_id"].map(did_to_name).fillna("?")
+            sub["醫師"] = sub["醫師名"] + "(" + sub["診所"] + ")"
+            sub["回診率"] = [
+                (r / t) if t else None
+                for r, t in zip(sub["returned"], sub["first_visit_total"])
+            ]
+            sub = sub.sort_values(["診所", "first_visit_total"], ascending=[True, False])
+            order = sub["醫師"].tolist()
+            cats = ["初診人數", "初診回診人數"]
+            long_fv = pd.concat([
+                pd.DataFrame({
+                    "醫師": sub["醫師"], "類別": cats[0],
+                    "人數": sub["first_visit_total"],
+                    "標籤": sub["first_visit_total"].astype(str),
+                }),
+                pd.DataFrame({
+                    "醫師": sub["醫師"], "類別": cats[1],
+                    "人數": sub["returned"],
+                    "標籤": [
+                        f"{r} ({rate * 100:.0f}%)" if rate is not None else str(r)
+                        for r, rate in zip(sub["returned"], sub["回診率"])
+                    ],
+                }),
+            ], ignore_index=True)
+            fv_bars = alt.Chart(long_fv).mark_bar().encode(
+                x=alt.X("醫師:N", sort=order, title=None, axis=alt.Axis(labelAngle=0)),
+                xOffset=alt.XOffset("類別:N", sort=cats),
+                y=alt.Y("人數:Q", title="人數"),
+                color=alt.Color(
+                    "類別:N", sort=cats,
+                    scale=alt.Scale(domain=cats, range=["#6A5ACD", "#FFA07A"]),
+                    legend=alt.Legend(title=None, orient="top"),
+                ),
+                tooltip=["醫師", "類別", alt.Tooltip("人數:Q", format=",")],
+            )
+            fv_text = alt.Chart(long_fv).mark_text(
+                dy=-8, fontSize=12, fontWeight="bold", color="#333",
+            ).encode(
+                x=alt.X("醫師:N", sort=order),
+                xOffset=alt.XOffset("類別:N", sort=cats),
+                y=alt.Y("人數:Q"),
+                text="標籤:N",
+            )
+            st.altair_chart(
+                alt.layer(fv_bars, fv_text).properties(
+                    height=380, title=f"{sel_fv_month[:7]} 初診人數 vs 初診回診人數（括號＝回診率）",
+                ),
+                use_container_width=True,
+            )
+            tot_first = int(sub["first_visit_total"].sum())
+            tot_ret = int(sub["returned"].sum())
+            k1, k2, k3 = st.columns(3)
+            k1.metric("初診人數合計", f"{tot_first:,}")
+            k2.metric("初診回診人數合計", f"{tot_ret:,}")
+            k3.metric("整體回診率", f"{tot_ret / tot_first * 100:.1f}%" if tot_first else "—")
+            with st.expander("📋 初診回診明細（含列印日期）"):
+                tbl = pd.DataFrame({
+                    "診所": sub["診所"], "醫師": sub["醫師名"],
+                    "初診人數": sub["first_visit_total"],
+                    "回診人數": sub["returned"], "未回診": sub["not_returned"],
+                    "回診率(%)": [
+                        round(rate * 100, 1) if rate is not None else None for rate in sub["回診率"]
+                    ],
+                    "列印日期": sub.get("printed_on", pd.Series([None] * len(sub))).fillna("—"),
+                })
+                st.dataframe(tbl, use_container_width=True, hide_index=True)
+
     # ─── 看診結構（健保人次分布）───
     st.divider()
     st.subheader("👥 健保看診結構（人次分布）")
@@ -1923,6 +2029,11 @@ def page_import():
 
     # ─── 健保人數+初診統計（批次）────────────────────
     _section_visit_count()
+
+    st.divider()
+
+    # ─── 醫師初診追蹤（批次；v19 初診回診率）──────────
+    _section_first_visit_followup()
 
     st.divider()
 
@@ -4514,6 +4625,99 @@ def _import_visit_records(
             st.code(e)
     elif doctor_records or clinic_rates:
         st.balloons()
+
+
+def _section_first_visit_followup():
+    """醫師初診追蹤（v19，院長 2026-12-30）— 醫資系統「病患關懷追蹤名冊」每醫師每月一檔。
+    只讀末列兩個總計：「總計全部」＝初診總人數、「總計回診」＝應回診未回診（名稱與語意相反）。
+    月份＋醫師由檔名判讀、診所由內文 A1 判讀 → doctor_first_visit_followup (clinic, doctor, month) upsert。
+    病患名冊個資不讀、不入庫。"""
+    from data_processor.first_visit_followup import parse_first_visit_followup
+
+    st.subheader("🔁 醫師初診追蹤（批次）")
+    st.caption(
+        "檔名規則：『{民國年月}{醫師}醫師初診追蹤.xlsx』"
+        "（例：11506胡舒婷醫師初診追蹤.xlsx → 2026-06 胡舒婷）；"
+        "**診所由檔案內文 A1 判讀**（兩間診所的檔名會一樣，可一起上傳）。"
+        "只讀取末列總計：「總計全部」＝初診總人數、「總計回診」＝**應回診未回診**人數 → "
+        "回診人數＝初診 − 未回診、回診率＝回診 ÷ 初診。病患名冊個資不會寫入資料庫。"
+        "同一診所／醫師／月份重傳＝覆蓋（回診狀態會隨時間增加，建議月底後再列印）。"
+    )
+    uploaded_files = st.file_uploader(
+        "上傳一份或多份 醫師初診追蹤 xlsx",
+        type=["xlsx"], accept_multiple_files=True, key="fvf_uploader",
+    )
+    if not uploaded_files:
+        return
+
+    sb = get_authed_client()
+    clinics = sb.table("clinics").select("id, short_name, code").execute().data
+    cid_to_short = {c["id"]: c["short_name"] for c in clinics}
+    doctors_resp = sb.table("doctors").select("id, name").execute()
+    name_to_did = {d["name"]: d["id"] for d in doctors_resp.data}
+
+    records: dict[tuple, dict] = {}
+    rows: list[dict] = []
+    errors: list[str] = []
+    dup_notes: list[str] = []
+    for f in uploaded_files:
+        try:
+            rec, meta = parse_first_visit_followup(f, f.name, clinics, name_to_did)
+        except Exception as e:
+            errors.append(f"{f.name}：{e}")
+            continue
+        key = (rec["clinic_id"], rec["doctor_id"], rec["service_month"])
+        if key in records:
+            dup_notes.append(
+                f"{f.name} 與 {records[key]['source_filename']} 是同一診所／醫師／月份，以本檔為準"
+            )
+        records[key] = rec
+        rate = meta["return_rate"]
+        rows.append({
+            "檔名": f.name,
+            "診所": cid_to_short.get(rec["clinic_id"], "?"),
+            "醫師": meta["doctor_name"],
+            "服務月": rec["service_month"][:7],
+            "初診人數": rec["first_visit_total"],
+            "回診人數": meta["returned"],
+            "未回診": rec["not_returned"],
+            "回診率(%)": round(rate * 100, 1) if rate is not None else None,
+            "列印日": rec["printed_on"] or "—",
+            "診所判讀": meta["clinic_how"],
+            "備註": "；".join(meta["warnings"]),
+        })
+
+    if errors:
+        st.error("部分檔案解析失敗（未納入匯入）：")
+        for e in errors:
+            st.code(e)
+    if not rows:
+        return
+
+    st.markdown("**檔案判讀結果：**")
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    if dup_notes:
+        st.warning("⚠️ 批次內重複：\n\n" + "\n".join(f"- {d}" for d in dup_notes))
+    if any(r["備註"] for r in rows):
+        st.info("ℹ️ 有檔案的名冊筆數與「總計回診」不符，仍照總計列匯入，請回頭核對該檔。")
+
+    if st.button(
+        f"💾 確認匯入醫師初診追蹤（{len(records)} 筆，覆蓋同診所／醫師／月份）",
+        type="primary", key="fvf_save",
+    ):
+        try:
+            sb.table("doctor_first_visit_followup").upsert(
+                list(records.values()),
+                on_conflict="clinic_id,doctor_id,service_month",
+            ).execute()
+            st.success(f"✅ 醫師初診追蹤寫入 {len(records)} 筆")
+            st.balloons()
+        except Exception as e:
+            msg = f"寫入失敗：{e}"
+            if "doctor_first_visit_followup" in str(e):
+                msg += ("\n\n👉 請先在 Supabase SQL Editor 執行 migration_v18_to_v19.sql"
+                        "（建立 doctor_first_visit_followup 表）。")
+            st.error(msg)
 
 
 def _section_capacity_quota():
