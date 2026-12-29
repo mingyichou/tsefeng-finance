@@ -40,7 +40,7 @@ jobs:
         run: |
           # 查一張一定存在的表；anon key 受 RLS 限制，回 [] 也沒關係，重點是請求有進到資料庫
           code=$(curl -sS -o /tmp/body.txt -w "%{http_code}" \
-            "$SUPABASE_URL/rest/v1/allowed_users?select=id&limit=1" \
+            "$SUPABASE_URL/rest/v1/allowed_users?select=*&limit=1" \
             -H "apikey: $SUPABASE_ANON_KEY" \
             -H "Authorization: Bearer $SUPABASE_ANON_KEY")
           echo "REST HTTP $code"
