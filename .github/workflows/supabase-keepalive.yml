@@ -1,0 +1,70 @@
+name: Supabase keep-alive
+
+# 目的：Supabase 免費方案的專案閒置 7 天會自動暫停（2026-12-29 就是這樣登入全掛）。
+# 每 3 天用 anon key 打一次 REST 端點，讓專案保持活躍。
+#
+# 需要的 repo secret（Settings → Secrets and variables → Actions）：
+#   SUPABASE_ANON_KEY  = Streamlit secrets 裡 [supabase].publishable_key 那一把（anon / publishable key）
+#
+# 手動測試：Actions 頁面選這支 workflow → Run workflow，或 `gh workflow run supabase-keepalive.yml`
+
+on:
+  schedule:
+    # UTC 01:00 = 台灣 09:00；每月 1/4/7/…/31 日跑，間隔最長 3 天（跨月時會更短）
+    - cron: "0 1 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write   # 用來自我 re-enable：公開 repo 60 天沒 commit 時 GitHub 會停用排程 workflow
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SUPABASE_URL: https://dlovfeucgupxvzuehtla.supabase.co
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+    steps:
+      - name: Check secret is configured
+        run: |
+          if [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::repo secret SUPABASE_ANON_KEY 尚未設定，keep-alive 無法生效"
+            exit 1
+          fi
+
+      - name: Ping Supabase REST (counts as project activity)
+        run: |
+          # 查一張一定存在的表；anon key 受 RLS 限制，回 [] 也沒關係，重點是請求有進到資料庫
+          code=$(curl -sS -o /tmp/body.txt -w "%{http_code}" \
+            "$SUPABASE_URL/rest/v1/allowed_users?select=id&limit=1" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY")
+          echo "REST HTTP $code"
+          if [ "$code" != "200" ] && [ "$code" != "206" ]; then
+            echo "::error::REST 回 $code：$(head -c 300 /tmp/body.txt)"
+            exit 1
+          fi
+
+      - name: Ping Supabase Auth health
+        run: |
+          code=$(curl -sS -o /dev/null -w "%{http_code}" \
+            "$SUPABASE_URL/auth/v1/health" \
+            -H "apikey: $SUPABASE_ANON_KEY")
+          echo "Auth HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::warning::Auth health 回 $code（REST 已成功，仍算有活動）"
+          fi
+
+      - name: Keep this scheduled workflow enabled
+        # GitHub 會在公開 repo 60 天沒有 commit 時自動停用排程 workflow；
+        # 每次跑完重新 enable 一次可重置計時器，不需要製造假 commit。
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/supabase-keepalive.yml/enable" \
+            && echo "workflow re-enabled" \
+            || echo "::warning::re-enable 失敗（不影響這次 keep-alive）"
