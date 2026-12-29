@@ -9,7 +9,7 @@
   （瀏覽器重複下載的「… (1).xlsx」也接受）
 
 檔案結構（sheet 名「病患關懷追蹤名冊1151229」）：
-  R1  澤豐中醫診所(3807350271)                       ← 診所名＋健保機構代碼（判讀診所用）
+  R1  澤豐中醫診所(3807350271)  或  澤沛中醫診所（澤沛檔不帶代碼） ← 判讀診所只看表頭以上的標題列
   R2  12月29日病患關懷追蹤名冊
   R3  列印日期：115/12/29 15:21      列印人員：周明毅 ← 列印日（回診狀態會隨時間變，留作參考）
   R4  病患編號｜病患姓名｜出生日期｜手機｜地址｜…｜初診日期｜回診天數   ← 表頭
@@ -42,7 +42,7 @@ _PRINTED_RE = re.compile(r"列印日期\s*[：:]\s*(\d{2,4})\s*[/\-.]\s*(\d{1,2}
 _CODE_RE = re.compile(r"\((\d{8,12})\)")
 _NUM_RE = re.compile(r"(\d+)")
 _HEADER_HINTS = ("病患編號", "病患姓名")
-_SCAN_ROWS = 6          # 診所名／列印日期只會在前幾列
+_TITLE_FALLBACK_ROWS = 3   # 找不到表頭時，標題區只看前 3 列（診所名／列印日期都在這）
 _HEADER_SCAN_ROWS = 10
 
 
@@ -103,28 +103,42 @@ def parse_printed_on(text: str) -> date | None:
 def detect_clinic(texts: list[str], clinics: list[dict]) -> dict | None:
     """從前幾列文字判讀診所。
 
+    texts：**標題區**（表頭「病患編號」列以上，通常 R1~R3）的儲存格文字，依出現順序。
+           ⚠️ 絕不可把病患列餵進來：備註欄常寫「幾乎都在澤豐」之類，會誤判成第二間診所。
     clinics: [{id, short_name, code}]（code 可缺）。
-    先比健保機構代碼「(3807350271)」（最可靠），沒有代碼才比簡稱 澤豐／澤沛。
-    同時命中多間 → ValueError；都沒命中 → None（呼叫端決定要報錯或讓使用者手選）。
+    判讀順序：
+      1. 健保機構代碼「(3807350271)」（澤豐檔 A1 有帶，最可靠）
+      2. 簡稱 澤豐／澤沛：逐格比對，**取第一個含診所名的儲存格**（即 A1）；
+         同一格同時含兩間才算無法判讀。
+    都沒命中 → None（呼叫端決定要報錯或讓使用者手選）。
     """
-    joined = " ".join(t for t in texts if t)
-    hits: dict[int, str] = {}
+    texts = [t for t in texts if t]
+    joined = " ".join(texts)
     codes = set(_CODE_RE.findall(joined))
-    for c in clinics:
-        code = _clean(c.get("code"))
-        if code and code in codes:
-            hits[c["id"]] = f"機構代碼 {code}"
-    if not hits:
-        for c in clinics:
-            short = _clean(c.get("short_name"))
-            if short and short in joined:
-                hits[c["id"]] = f"名稱含「{short}」"
-    if len(hits) > 1:
-        raise ValueError("內文同時出現多間診所，無法判讀：" + "、".join(hits.values()))
-    if not hits:
-        return None
-    cid, how = next(iter(hits.items()))
-    return {"clinic_id": cid, "how": how}
+    code_hits = {
+        c["id"]: f"機構代碼 {_clean(c.get('code'))}"
+        for c in clinics if _clean(c.get("code")) and _clean(c.get("code")) in codes
+    }
+    if len(code_hits) > 1:
+        raise ValueError("內文同時出現多間診所的機構代碼：" + "、".join(code_hits.values()))
+    if code_hits:
+        cid, how = next(iter(code_hits.items()))
+        return {"clinic_id": cid, "how": how}
+
+    for t in texts:
+        name_hits = {
+            c["id"]: f"名稱含「{_clean(c.get('short_name'))}」"
+            for c in clinics
+            if _clean(c.get("short_name")) and _clean(c.get("short_name")) in t
+        }
+        if len(name_hits) > 1:
+            raise ValueError(
+                f"同一格同時出現多間診所名，無法判讀：{t[:40]}（" + "、".join(name_hits.values()) + "）"
+            )
+        if name_hits:
+            cid, how = next(iter(name_hits.items()))
+            return {"clinic_id": cid, "how": how}
+    return None
 
 
 def _parse_total_row(cells: list[str]) -> dict[str, int]:
@@ -173,20 +187,22 @@ def parse_first_visit_followup(
         raise ValueError("檔案沒有內容")
     grid = [[_clean(v) for v in row] for row in df.itertuples(index=False, name=None)]
 
-    head_texts = [t for row in grid[:_SCAN_ROWS] for t in row if t]
-    clinic = detect_clinic(head_texts, clinics)
-    if clinic is None:
-        raise ValueError(
-            "內文找不到診所名稱／機構代碼（A1 應為「澤豐中醫診所(3807350271)」之類）"
-        )
-    printed_on = next(
-        (parse_printed_on(t) for t in head_texts if "列印日期" in t), None
-    )
-
     header_idx = next(
         (i for i, row in enumerate(grid[:_HEADER_SCAN_ROWS])
          if any(h in row for h in _HEADER_HINTS)),
         None,
+    )
+    # 標題區 = 表頭列以上（R1~R3）；找不到表頭才退回前 3 列。
+    # 絕不掃病患列：備註欄常有「幾乎都在澤豐」之類字樣，會把澤沛檔誤判成兩間診所。
+    title_rows = grid[:header_idx] if header_idx else grid[:_TITLE_FALLBACK_ROWS]
+    head_texts = [t for row in title_rows for t in row if t]
+    clinic = detect_clinic(head_texts, clinics)
+    if clinic is None:
+        raise ValueError(
+            "標題列找不到診所名稱／機構代碼（A1 應為「澤豐中醫診所(3807350271)」或「澤沛中醫診所」）"
+        )
+    printed_on = next(
+        (parse_printed_on(t) for t in head_texts if "列印日期" in t), None
     )
     total_idx = next(
         (i for i in range(len(grid) - 1, -1, -1)
