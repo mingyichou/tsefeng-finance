@@ -40,6 +40,7 @@ from auth import (
 )
 from pages_app import (
     page_dashboard,
+    page_doctor_analysis,
     page_overview,
     page_monthly_pl,
     page_reports,
@@ -97,6 +98,7 @@ def render_main_app():
 
         menu_items = [
             "📊 業績與財務儀表板",
+            "👨‍⚕️ 醫師個人業績分析",
             "💰 月度實帳金流分析",
             "📈 月度損益分析",
             "🖨️ 財報列印",
@@ -128,6 +130,8 @@ def render_main_app():
         sign_out()
     elif choice == "📊 業績與財務儀表板":
         page_dashboard()
+    elif choice == "👨‍⚕️ 醫師個人業績分析":
+        page_doctor_analysis()
     elif choice == "💰 月度實帳金流分析":
         page_overview()
     elif choice == "📈 月度損益分析":

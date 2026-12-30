@@ -268,15 +268,94 @@ def page_dashboard():
         ).properties(height=350)
         st.altair_chart(bar2, use_container_width=True)
 
-    # ─── 初診人數 & 初診率分析（每診所一張小圖，左柱人數、右柱率；雙 Y 軸）───
+    # ─── 健保人數分析（A91+複針「申報人數」：內科／內針／針傷 堆疊；近 6 個月）───
     st.divider()
-    st.subheader("🆕 初診人數 & 初診率分析")
-    st.caption("每月一組雙柱：左柱=初診人數（左 Y 軸），右柱=初診率(%)（右 Y 軸）。")
+    st.subheader("🏥 健保人數分析（申報人數，近 6 個月）")
+    st.caption(
+        "來源：門診申報 A91+複針 檔（醫師門診申報業績人數統計）各醫師加總＝檔內「總計」列。"
+        "內科＝「內科」欄；內針＝D01針+藥＋D05中複針+藥＋D07高複針+藥；"
+        "針傷＝E90人數＋D02針＋D06中複針＋D08高複針；三者相加＝「健保」人數（柱頂標示）。"
+        "固定顯示各診所最新 6 個已上傳月份，與上方月份篩選無關。"
+    )
+    MIX_COLS = {"內科": "nhi_mix_internal", "內針": "nhi_mix_acu_drug", "針傷": "nhi_mix_acu_trauma"}
+    MIX_CATS = list(MIX_COLS.keys())
+    MIX_COLORS = ["#6A5ACD", "#9370DB", "#FFA07A"]
+    if out_df.empty or "nhi_mix_total" not in out_df.columns:
+        st.info(
+            "尚無健保申報人數分類資料"
+            "（請先執行 migration_v19_to_v20.sql，再到匯入區重新上傳各月 A91+複針 檔）"
+        )
+    else:
+        mix_df = out_df[out_df["nhi_mix_total"].notna()].copy()
+        mix_df = mix_df[mix_df["service_month"] >= MIN_SERVICE_MONTH]
+        if clinic_filter != "全部":
+            cid = next(c["id"] for c in clinics_data if c["short_name"] == clinic_filter)
+            mix_df = mix_df[mix_df["clinic_id"] == cid]
+        if mix_df.empty:
+            st.info("尚無健保申報人數分類資料（A91+複針 檔需在 v20 之後重新上傳才會帶入分類人數）")
+        else:
+            mix_df["診所"] = mix_df["clinic_id"].map(cid_to_short)
+            mix_df["月份"] = mix_df["service_month"].str[:7]
+            for col in list(MIX_COLS.values()) + ["nhi_mix_total"]:
+                mix_df[col] = pd.to_numeric(mix_df[col], errors="coerce").fillna(0).astype(int)
+            cols_mix = st.columns(2)
+            for i, c_short in enumerate(["澤豐", "澤沛"]):
+                with cols_mix[i]:
+                    sub = mix_df[mix_df["診所"] == c_short]
+                    if sub.empty:
+                        st.info(f"{c_short}：尚無申報人數分類資料")
+                        continue
+                    last6 = sorted(sub["月份"].unique())[-6:]
+                    sub = sub[sub["月份"].isin(last6)]
+                    agg = sub.groupby("月份", as_index=False)[
+                        list(MIX_COLS.values()) + ["nhi_mix_total"]
+                    ].sum()
+                    long_mix = agg.melt(
+                        id_vars=["月份", "nhi_mix_total"], value_vars=list(MIX_COLS.values()),
+                        var_name="類別", value_name="人數",
+                    )
+                    long_mix["類別"] = long_mix["類別"].map({v: k for k, v in MIX_COLS.items()})
+                    long_mix["類別序"] = long_mix["類別"].map({k: i2 for i2, k in enumerate(MIX_CATS)})
+                    bars_mix = alt.Chart(long_mix).mark_bar().encode(
+                        x=alt.X("月份:N", sort=last6, title=None, axis=alt.Axis(labelAngle=0)),
+                        y=alt.Y("人數:Q", stack="zero", title="健保人數"),
+                        color=alt.Color(
+                            "類別:N", sort=MIX_CATS,
+                            scale=alt.Scale(domain=MIX_CATS, range=MIX_COLORS),
+                            legend=alt.Legend(title=None, orient="top"),
+                        ),
+                        order=alt.Order("類別序:Q", sort="ascending"),
+                        tooltip=["月份", "類別", alt.Tooltip("人數:Q", format=",")],
+                    )
+                    tot_mix = alt.Chart(agg).mark_text(
+                        dy=-8, fontSize=12, fontWeight="bold", color="#333",
+                    ).encode(
+                        x=alt.X("月份:N", sort=last6),
+                        y=alt.Y("nhi_mix_total:Q"),
+                        text=alt.Text("nhi_mix_total:Q", format=","),
+                    )
+                    st.altair_chart(
+                        alt.layer(bars_mix, tot_mix).properties(title=c_short, height=340),
+                        use_container_width=True,
+                    )
+                    chk = agg[(agg[list(MIX_COLS.values())].sum(axis=1)) != agg["nhi_mix_total"]]
+                    if not chk.empty:
+                        st.caption(
+                            "⚠️ " + "、".join(chk["月份"]) + "：內科+內針+針傷 ≠ 健保人數，請回頭核對該月 A91+複針 檔"
+                        )
+
+    # ─── 初診人數 & 初診率分析（近 6 個月；每診所一張小圖，左柱人數、右柱率；雙 Y 軸）───
+    st.divider()
+    st.subheader("🆕 初診人數 & 初診率分析（近 6 個月）")
+    st.caption(
+        "每月一組雙柱：左柱=初診人數（左 Y 軸，柱頂標人數），右柱=初診率(%)（右 Y 軸，柱頂標 %）。"
+        "固定顯示各診所最新 6 個已上傳月份，與上方月份篩選無關。"
+    )
     rates_df = pd.DataFrame(clinic_rates) if clinic_rates else pd.DataFrame()
     if rates_df.empty:
         st.info("尚無 clinic_visit_rates 資料（健保人數+初診統計表）")
     else:
-        rates_f = rates_df[rates_df["service_month"].isin(sel_months)].copy()
+        rates_f = rates_df[rates_df["service_month"] >= MIN_SERVICE_MONTH].copy()
         if clinic_filter != "全部":
             cid = next(c["id"] for c in clinics_data if c["short_name"] == clinic_filter)
             rates_f = rates_f[rates_f["clinic_id"] == cid]
@@ -291,143 +370,56 @@ def page_dashboard():
             rates_f["初診人數"] = pd.to_numeric(
                 rates_f["first_visit_count"], errors="coerce"
             ).fillna(0).astype(int)
+            rates_f["率標籤"] = [
+                f"{v:.1f}%" if pd.notna(v) else "" for v in rates_f["初診率(%)"]
+            ]
 
             # 左半=澤豐、右半=澤沛 各一張獨立 chart（用 st.columns 分欄；hconcat 在
             # use_container_width=True 下無法均分，會把每張圖壓到 150px 左右）
             cols = st.columns(2)
             for i, c_short in enumerate(["澤豐", "澤沛"]):
                 with cols[i]:
-                    sub = rates_f[rates_f["診所"] == c_short].sort_values("月份")
+                    sub = rates_f[rates_f["診所"] == c_short].sort_values("月份").tail(6)
                     if sub.empty:
-                        st.info(f"{c_short}：該期間無初診資料")
+                        st.info(f"{c_short}：尚無初診資料")
                         continue
+                    month_order = sub["月份"].tolist()
                     bar_count = alt.Chart(sub).mark_bar(
                         xOffset=-18, width=32, color="#6A5ACD",
                     ).encode(
-                        x=alt.X("月份:N", sort="ascending", title=None),
+                        x=alt.X("月份:N", sort=month_order, title=None, axis=alt.Axis(labelAngle=0)),
                         y=alt.Y("初診人數:Q",
                                 axis=alt.Axis(title="初診人數", titleColor="#6A5ACD")),
                         tooltip=["月份", alt.Tooltip("初診人數:Q", format=",")],
                     )
+                    txt_count = alt.Chart(sub).mark_text(
+                        xOffset=-18, dy=-7, fontSize=11, fontWeight="bold", color="#6A5ACD",
+                    ).encode(
+                        x=alt.X("月份:N", sort=month_order),
+                        y=alt.Y("初診人數:Q"),
+                        text=alt.Text("初診人數:Q", format=","),
+                    )
                     bar_rate = alt.Chart(sub).mark_bar(
                         xOffset=18, width=32, color="#FFA07A",
                     ).encode(
-                        x=alt.X("月份:N", sort="ascending", title=None),
+                        x=alt.X("月份:N", sort=month_order, title=None),
                         y=alt.Y("初診率(%):Q",
                                 axis=alt.Axis(title="初診率(%)",
                                               titleColor="#FFA07A", orient="right")),
                         tooltip=["月份", alt.Tooltip("初診率(%):Q", format=".2f")],
                     )
-                    sub_chart = alt.layer(bar_count, bar_rate).resolve_scale(
-                        y="independent"
-                    ).properties(title=c_short, height=340)
+                    txt_rate = alt.Chart(sub).mark_text(
+                        xOffset=18, dy=-7, fontSize=11, fontWeight="bold", color="#E07A5F",
+                    ).encode(
+                        x=alt.X("月份:N", sort=month_order),
+                        y=alt.Y("初診率(%):Q"),
+                        text="率標籤:N",
+                    )
+                    sub_chart = alt.layer(
+                        alt.layer(bar_count, txt_count),
+                        alt.layer(bar_rate, txt_rate),
+                    ).resolve_scale(y="independent").properties(title=c_short, height=340)
                     st.altair_chart(sub_chart, use_container_width=True)
-
-    # ─── 初診回診率比較（醫師初診追蹤；v19）───
-    st.divider()
-    st.subheader("🔁 初診回診率比較（各醫師）")
-    st.caption(
-        "來源：匯入區「醫師初診追蹤」（醫資系統病患關懷追蹤名冊）。每位醫師兩柱："
-        "左柱＝初診人數，右柱＝初診回診人數（＝初診 − 應回診未回診），右柱上方標回診率。"
-        "預設顯示最新一個已上傳的月份；上方「診所」篩選同樣適用。"
-    )
-    try:
-        fv_rows = sb.table("doctor_first_visit_followup").select("*").execute().data
-    except Exception as e:
-        fv_rows = None
-        if "doctor_first_visit_followup" in str(e):
-            st.info(
-                "尚未建立 doctor_first_visit_followup 表"
-                "（請先在 Supabase SQL Editor 執行 migration_v18_to_v19.sql）"
-            )
-        else:
-            st.warning(f"初診追蹤資料讀取失敗：{e!s:.120}")
-    if fv_rows is not None:
-        fv_df = pd.DataFrame(fv_rows)
-        if not fv_df.empty:
-            fv_df = fv_df[fv_df["service_month"] >= MIN_SERVICE_MONTH].copy()
-            if clinic_filter != "全部":
-                cid = next(c["id"] for c in clinics_data if c["short_name"] == clinic_filter)
-                fv_df = fv_df[fv_df["clinic_id"] == cid]
-        if fv_df.empty:
-            st.info("尚無醫師初診追蹤資料（請至「本月資料匯入區 → 醫師初診追蹤」上傳）")
-        else:
-            fv_months = sorted(fv_df["service_month"].unique(), reverse=True)
-            sel_fv_month = st.selectbox(
-                "初診回診率 — 月份", options=fv_months, index=0,
-                format_func=lambda d: d[:7], key="dash_fv_month",
-            )
-            sub = fv_df[fv_df["service_month"] == sel_fv_month].copy()
-            for col in ("first_visit_total", "not_returned"):
-                sub[col] = pd.to_numeric(sub[col], errors="coerce").fillna(0).astype(int)
-            sub["returned"] = sub["first_visit_total"] - sub["not_returned"]
-            sub["診所"] = sub["clinic_id"].map(cid_to_short).fillna("?")
-            sub["醫師名"] = sub["doctor_id"].map(did_to_name).fillna("?")
-            sub["醫師"] = sub["醫師名"] + "(" + sub["診所"] + ")"
-            sub["回診率"] = [
-                (r / t) if t else None
-                for r, t in zip(sub["returned"], sub["first_visit_total"])
-            ]
-            sub = sub.sort_values(["診所", "first_visit_total"], ascending=[True, False])
-            order = sub["醫師"].tolist()
-            cats = ["初診人數", "初診回診人數"]
-            long_fv = pd.concat([
-                pd.DataFrame({
-                    "醫師": sub["醫師"], "類別": cats[0],
-                    "人數": sub["first_visit_total"],
-                    "標籤": sub["first_visit_total"].astype(str),
-                }),
-                pd.DataFrame({
-                    "醫師": sub["醫師"], "類別": cats[1],
-                    "人數": sub["returned"],
-                    "標籤": [
-                        f"{r} ({rate * 100:.0f}%)" if rate is not None else str(r)
-                        for r, rate in zip(sub["returned"], sub["回診率"])
-                    ],
-                }),
-            ], ignore_index=True)
-            fv_bars = alt.Chart(long_fv).mark_bar().encode(
-                x=alt.X("醫師:N", sort=order, title=None, axis=alt.Axis(labelAngle=0)),
-                xOffset=alt.XOffset("類別:N", sort=cats),
-                y=alt.Y("人數:Q", title="人數"),
-                color=alt.Color(
-                    "類別:N", sort=cats,
-                    scale=alt.Scale(domain=cats, range=["#6A5ACD", "#FFA07A"]),
-                    legend=alt.Legend(title=None, orient="top"),
-                ),
-                tooltip=["醫師", "類別", alt.Tooltip("人數:Q", format=",")],
-            )
-            fv_text = alt.Chart(long_fv).mark_text(
-                dy=-8, fontSize=12, fontWeight="bold", color="#333",
-            ).encode(
-                x=alt.X("醫師:N", sort=order),
-                xOffset=alt.XOffset("類別:N", sort=cats),
-                y=alt.Y("人數:Q"),
-                text="標籤:N",
-            )
-            st.altair_chart(
-                alt.layer(fv_bars, fv_text).properties(
-                    height=380, title=f"{sel_fv_month[:7]} 初診人數 vs 初診回診人數（括號＝回診率）",
-                ),
-                use_container_width=True,
-            )
-            tot_first = int(sub["first_visit_total"].sum())
-            tot_ret = int(sub["returned"].sum())
-            k1, k2, k3 = st.columns(3)
-            k1.metric("初診人數合計", f"{tot_first:,}")
-            k2.metric("初診回診人數合計", f"{tot_ret:,}")
-            k3.metric("整體回診率", f"{tot_ret / tot_first * 100:.1f}%" if tot_first else "—")
-            with st.expander("📋 初診回診明細（含列印日期）"):
-                tbl = pd.DataFrame({
-                    "診所": sub["診所"], "醫師": sub["醫師名"],
-                    "初診人數": sub["first_visit_total"],
-                    "回診人數": sub["returned"], "未回診": sub["not_returned"],
-                    "回診率(%)": [
-                        round(rate * 100, 1) if rate is not None else None for rate in sub["回診率"]
-                    ],
-                    "列印日期": sub.get("printed_on", pd.Series([None] * len(sub))).fillna("—"),
-                })
-                st.dataframe(tbl, use_container_width=True, hide_index=True)
 
     # ─── 看診結構（健保人次分布）───
     st.divider()
@@ -495,10 +487,223 @@ def page_dashboard():
         st.dataframe(detail, use_container_width=True, hide_index=True)
 
     # ─── 醫師個人業績比較（下半部，獨立月份選擇器 + 兩院強制顯示）───
-    _section_doctor_personal_compare(sb)
 
 
 # ─── 醫師業績比較區塊（dashboard 下半部）────────────────────
+def page_doctor_analysis():
+    """醫師個人業績分析（2026-12-30 自儀表板拆出為獨立頁）。
+    月份單選、永遠兩院都顯示：
+      1. 醫師人數分析（A91+複針 申報人數：內科／內針／針傷 堆疊，澤豐在前含支援醫、澤沛在後）
+      2. 初診回診率比較（醫師初診追蹤；v19）
+      3~. 健保平均人次／自費銷售額／產值 vs 成本／合理門診量（原「醫師個人業績比較」）
+    """
+    import altair as alt
+
+    st.title("👨‍⚕️ 醫師個人業績分析")
+    st.caption("月份單選；永遠兩院都顯示，醫師標籤為「醫師(診所)」，澤豐（含支援醫師）在前、澤沛在後。")
+
+    sb = get_authed_client()
+    try:
+        clinics_data = sb.table("clinics").select("id, short_name").execute().data
+        doctors_data = sb.table("doctors").select("id, name").execute().data
+        m_out = [r["service_month"] for r in
+                 sb.table("doctor_outpatient_summary").select("service_month").execute().data]
+        m_vis = [r["service_month"] for r in
+                 sb.table("doctor_visit_stats").select("service_month").execute().data]
+    except Exception as e:
+        st.error(f"資料庫讀取失敗：{e}")
+        return
+    fv_rows_all: list[dict] | None
+    fv_err = ""
+    try:
+        fv_rows_all = sb.table("doctor_first_visit_followup").select("*").execute().data
+    except Exception as e:
+        fv_rows_all, fv_err = None, str(e)
+    m_fv = [r["service_month"] for r in (fv_rows_all or [])]
+
+    months = sorted(_filter_min_month(set(m_out + m_vis + m_fv)), reverse=True)
+    if not months:
+        st.info("尚無資料（請先到「本月資料匯入區」上傳門診申報／健保人數／醫師初診追蹤）")
+        return
+    sel_m = st.selectbox(
+        "月份（單選）", options=months,
+        format_func=lambda d: d[:7], key="doc_analysis_month",
+    )
+
+    cid_to_short = {c["id"]: c["short_name"] for c in clinics_data}
+    did_to_name = {d["id"]: d["name"] for d in doctors_data}
+    fz_id = next((c["id"] for c in clinics_data if c["short_name"] == "澤豐"), None)
+    fp_id = next((c["id"] for c in clinics_data if c["short_name"] == "澤沛"), None)
+    clinic_rank = {fz_id: 0, fp_id: 1}
+
+    # ─── 1. 醫師人數分析（申報人數：內科／內針／針傷 堆疊）───
+    st.divider()
+    st.subheader("👥 醫師人數分析（健保申報人數：內科／內針／針傷）")
+    st.caption(
+        "來源：該月 A91+複針 檔各醫師列。內科＝「內科」欄；內針＝D01針+藥＋D05中複針+藥＋D07高複針+藥；"
+        "針傷＝E90人數＋D02針＋D06中複針＋D08高複針；三者相加＝該醫師「健保」人數（柱頂標示）。"
+    )
+    MIX_COLS = {"內科": "nhi_mix_internal", "內針": "nhi_mix_acu_drug", "針傷": "nhi_mix_acu_trauma"}
+    MIX_CATS = list(MIX_COLS.keys())
+    MIX_COLORS = ["#6A5ACD", "#9370DB", "#FFA07A"]
+    try:
+        out_rows = (sb.table("doctor_outpatient_summary").select("*")
+                    .eq("service_month", sel_m).execute().data)
+    except Exception as e:
+        out_rows = []
+        st.warning(f"門診申報資料讀取失敗：{e!s:.120}")
+    odf = pd.DataFrame(out_rows)
+    if odf.empty or "nhi_mix_total" not in odf.columns or odf["nhi_mix_total"].notna().sum() == 0:
+        st.info(
+            f"{sel_m[:7]} 尚無申報人數分類資料"
+            "（需先執行 migration_v19_to_v20.sql，並重新上傳該月 A91+複針 檔）"
+        )
+    else:
+        odf = odf[odf["nhi_mix_total"].notna()].copy()
+        for col in list(MIX_COLS.values()) + ["nhi_mix_total"]:
+            odf[col] = pd.to_numeric(odf[col], errors="coerce").fillna(0).astype(int)
+        odf["診所"] = odf["clinic_id"].map(cid_to_short).fillna("?")
+        odf["醫師名"] = odf["doctor_id"].map(did_to_name).fillna("?")
+        odf["醫師"] = odf["醫師名"] + "(" + odf["診所"] + ")"
+        odf["診所序"] = odf["clinic_id"].map(clinic_rank).fillna(9)
+        odf = odf.sort_values(["診所序", "nhi_mix_total"], ascending=[True, False])
+        order_doc = odf["醫師"].tolist()
+        long_doc = odf.melt(
+            id_vars=["醫師", "診所", "nhi_mix_total"], value_vars=list(MIX_COLS.values()),
+            var_name="類別", value_name="人數",
+        )
+        long_doc["類別"] = long_doc["類別"].map({v: k for k, v in MIX_COLS.items()})
+        long_doc["類別序"] = long_doc["類別"].map({k: i for i, k in enumerate(MIX_CATS)})
+        bars_doc = alt.Chart(long_doc).mark_bar().encode(
+            x=alt.X("醫師:N", sort=order_doc, title=None, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("人數:Q", stack="zero", title="健保人數"),
+            color=alt.Color(
+                "類別:N", sort=MIX_CATS,
+                scale=alt.Scale(domain=MIX_CATS, range=MIX_COLORS),
+                legend=alt.Legend(title=None, orient="top"),
+            ),
+            order=alt.Order("類別序:Q", sort="ascending"),
+            tooltip=["醫師", "類別", alt.Tooltip("人數:Q", format=",")],
+        )
+        tot_doc = alt.Chart(odf).mark_text(
+            dy=-8, fontSize=12, fontWeight="bold", color="#333",
+        ).encode(
+            x=alt.X("醫師:N", sort=order_doc),
+            y=alt.Y("nhi_mix_total:Q"),
+            text=alt.Text("nhi_mix_total:Q", format=","),
+        )
+        st.altair_chart(
+            alt.layer(bars_doc, tot_doc).properties(
+                height=380, title=f"{sel_m[:7]} 各醫師健保申報人數（柱頂＝健保人數）",
+            ),
+            use_container_width=True,
+        )
+        bad = odf[odf[list(MIX_COLS.values())].sum(axis=1) != odf["nhi_mix_total"]]
+        if not bad.empty:
+            st.warning(
+                "⚠️ 內科+內針+針傷 ≠ 健保人數："
+                + "、".join(bad["醫師"]) + "（請回頭核對該月 A91+複針 檔）"
+            )
+        with st.expander("📋 醫師申報人數明細"):
+            tbl = odf[["診所", "醫師名"] + list(MIX_COLS.values()) + ["nhi_mix_total"]].rename(
+                columns={**{v: k for k, v in MIX_COLS.items()}, "醫師名": "醫師", "nhi_mix_total": "健保人數"}
+            )
+            st.dataframe(tbl, use_container_width=True, hide_index=True)
+
+    # ─── 2. 初診回診率比較（醫師初診追蹤；v19）───
+    st.divider()
+    st.subheader("🔁 初診回診率比較（各醫師）")
+    st.caption(
+        "來源：匯入區「醫師初診追蹤」（醫資系統病患關懷追蹤名冊）。每位醫師兩柱："
+        "左柱＝初診人數，右柱＝初診回診人數（＝初診 − 應回診未回診），右柱上方標「回診數 (回診率)」。"
+    )
+    if fv_rows_all is None:
+        if "doctor_first_visit_followup" in fv_err:
+            st.info("尚未建立 doctor_first_visit_followup 表（請先在 Supabase SQL Editor 執行 migration_v18_to_v19.sql）")
+        else:
+            st.warning(f"初診追蹤資料讀取失敗：{fv_err[:120]}")
+    else:
+        fv_df = pd.DataFrame(fv_rows_all)
+        sub = fv_df[fv_df["service_month"] == sel_m].copy() if not fv_df.empty else fv_df
+        if sub.empty:
+            st.info(f"{sel_m[:7]} 尚無醫師初診追蹤資料（請至「本月資料匯入區 → 醫師初診追蹤」上傳）")
+        else:
+            for col in ("first_visit_total", "not_returned"):
+                sub[col] = pd.to_numeric(sub[col], errors="coerce").fillna(0).astype(int)
+            sub["returned"] = sub["first_visit_total"] - sub["not_returned"]
+            sub["診所"] = sub["clinic_id"].map(cid_to_short).fillna("?")
+            sub["醫師名"] = sub["doctor_id"].map(did_to_name).fillna("?")
+            sub["醫師"] = sub["醫師名"] + "(" + sub["診所"] + ")"
+            sub["回診率"] = [
+                (r / t) if t else None
+                for r, t in zip(sub["returned"], sub["first_visit_total"])
+            ]
+            sub["診所序"] = sub["clinic_id"].map(clinic_rank).fillna(9)
+            sub = sub.sort_values(["診所序", "first_visit_total"], ascending=[True, False])
+            order = sub["醫師"].tolist()
+            cats = ["初診人數", "初診回診人數"]
+            long_fv = pd.concat([
+                pd.DataFrame({
+                    "醫師": sub["醫師"], "類別": cats[0],
+                    "人數": sub["first_visit_total"],
+                    "標籤": sub["first_visit_total"].astype(str),
+                }),
+                pd.DataFrame({
+                    "醫師": sub["醫師"], "類別": cats[1],
+                    "人數": sub["returned"],
+                    "標籤": [
+                        f"{r} ({rate * 100:.0f}%)" if rate is not None else str(r)
+                        for r, rate in zip(sub["returned"], sub["回診率"])
+                    ],
+                }),
+            ], ignore_index=True)
+            fv_bars = alt.Chart(long_fv).mark_bar().encode(
+                x=alt.X("醫師:N", sort=order, title=None, axis=alt.Axis(labelAngle=0)),
+                xOffset=alt.XOffset("類別:N", sort=cats),
+                y=alt.Y("人數:Q", title="人數"),
+                color=alt.Color(
+                    "類別:N", sort=cats,
+                    scale=alt.Scale(domain=cats, range=["#6A5ACD", "#FFA07A"]),
+                    legend=alt.Legend(title=None, orient="top"),
+                ),
+                tooltip=["醫師", "類別", alt.Tooltip("人數:Q", format=",")],
+            )
+            fv_text = alt.Chart(long_fv).mark_text(
+                dy=-8, fontSize=12, fontWeight="bold", color="#333",
+            ).encode(
+                x=alt.X("醫師:N", sort=order),
+                xOffset=alt.XOffset("類別:N", sort=cats),
+                y=alt.Y("人數:Q"),
+                text="標籤:N",
+            )
+            st.altair_chart(
+                alt.layer(fv_bars, fv_text).properties(
+                    height=380, title=f"{sel_m[:7]} 初診人數 vs 初診回診人數（括號＝回診率）",
+                ),
+                use_container_width=True,
+            )
+            tot_first = int(sub["first_visit_total"].sum())
+            tot_ret = int(sub["returned"].sum())
+            k1, k2, k3 = st.columns(3)
+            k1.metric("初診人數合計", f"{tot_first:,}")
+            k2.metric("初診回診人數合計", f"{tot_ret:,}")
+            k3.metric("整體回診率", f"{tot_ret / tot_first * 100:.1f}%" if tot_first else "—")
+            with st.expander("📋 初診回診明細（含列印日期）"):
+                tbl = pd.DataFrame({
+                    "診所": sub["診所"], "醫師": sub["醫師名"],
+                    "初診人數": sub["first_visit_total"],
+                    "回診人數": sub["returned"], "未回診": sub["not_returned"],
+                    "回診率(%)": [
+                        round(rate * 100, 1) if rate is not None else None for rate in sub["回診率"]
+                    ],
+                    "列印日期": sub.get("printed_on", pd.Series([None] * len(sub))).fillna("—"),
+                })
+                st.dataframe(tbl, use_container_width=True, hide_index=True)
+
+    # ─── 3~. 健保平均人次／自費銷售額／產值 vs 成本／合理門診量 ───
+    _section_doctor_personal_compare(sb, sel_m)
+
+
 def _nurse_head_count(avg_visits: float) -> int:
     """依當月該醫師健保平均人次判定護理師&助理人數。
     ≤ 10 → 1；10 < x ≤ 15 → 2；15 < x ≤ 30 → 3；> 30 → 4
@@ -613,37 +818,45 @@ def _salary_gross(sal_row: dict | None) -> int:
     )
 
 
-def _section_doctor_personal_compare(sb):
-    """醫師個人業績比較（單月，兩院強制顯示，全院 = 醫師跨院加總）"""
+def _section_doctor_personal_compare(sb, sel_m: str | None = None):
+    """醫師個人業績比較（單月，兩院強制顯示，全院 = 醫師跨院加總）
+
+    sel_m：由「👨‍⚕️ 醫師個人業績分析」頁傳入（共用該頁的月份單選，2026-12-30 拆頁後的用法）；
+           None 時維持舊行為（自帶標題與月份選單）。
+    """
     import altair as alt
 
-    st.divider()
-    st.header("👨‍⚕️ 醫師個人業績比較")
-    st.caption(
-        "本區塊與上半部的「診所」「月份」篩選**獨立**："
-        "永遠兩院都顯示；月份單選；「全院」= 醫師跨院加總。"
-    )
+    if sel_m is None:
+        st.divider()
+        st.header("👨‍⚕️ 醫師個人業績比較")
+        st.caption(
+            "本區塊與上半部的「診所」「月份」篩選**獨立**："
+            "永遠兩院都顯示；月份單選；「全院」= 醫師跨院加總。"
+        )
 
-    # 月份來源：outpatient + visit_stats
-    try:
-        m_out = [r["service_month"] for r in
-                 sb.table("doctor_outpatient_summary").select("service_month").execute().data]
-        m_vis = [r["service_month"] for r in
-                 sb.table("doctor_visit_stats").select("service_month").execute().data]
-    except Exception as e:
-        st.error(f"月份載入失敗：{e}")
-        return
-    months = sorted(_filter_min_month(set(m_out + m_vis)), reverse=True)
-    if not months:
-        st.info("尚無資料")
-        return
+        # 月份來源：outpatient + visit_stats
+        try:
+            m_out = [r["service_month"] for r in
+                     sb.table("doctor_outpatient_summary").select("service_month").execute().data]
+            m_vis = [r["service_month"] for r in
+                     sb.table("doctor_visit_stats").select("service_month").execute().data]
+        except Exception as e:
+            st.error(f"月份載入失敗：{e}")
+            return
+        months = sorted(_filter_min_month(set(m_out + m_vis)), reverse=True)
+        if not months:
+            st.info("尚無資料")
+            return
 
-    sel_m = st.selectbox(
-        "月份（單選）",
-        options=months,
-        format_func=lambda d: d[:7],
-        key="dash_doc_compare_month",
-    )
+        sel_m = st.selectbox(
+            "月份（單選）",
+            options=months,
+            format_func=lambda d: d[:7],
+            key="dash_doc_compare_month",
+        )
+    else:
+        st.divider()
+        st.caption("以下各圖：豐＝澤豐、沛＝澤沛、全＝「全院」（醫師跨院加總）。")
 
     # 撈該月所有資料
     try:
@@ -4345,6 +4558,15 @@ def _section_outpatient_report():
         "a91_137": "A91+複針 137 欄補表",
     }
 
+    def _a91_mix_check(recs: list[dict]) -> str:
+        """v20：每位醫師 內科+內針+針傷 應＝健保人數"""
+        bad = [
+            r for r in recs
+            if (r.get("nhi_mix_internal", 0) + r.get("nhi_mix_acu_drug", 0)
+                + r.get("nhi_mix_acu_trauma", 0)) != r.get("nhi_mix_total", 0)
+        ]
+        return "✅ 內科+內針+針傷＝健保" if not bad else f"⚠️ {len(bad)} 位醫師三分類合計≠健保"
+
     for f in uploaded_files:
         try:
             meta = detect_format(f.name)
@@ -4359,6 +4581,7 @@ def _section_outpatient_report():
                 "版式": f"{meta['clinic_short']} {kind_label[meta['kind']]}",
                 "服務月": meta["service_month"],
                 "醫師數": len(recs),
+                "人數對帳": _a91_mix_check(recs) if meta["kind"] == "a91_137" else "—",
             })
         except Exception as e:
             errors.append(f"{f.name}：{e}")
@@ -4415,7 +4638,9 @@ def _import_outpatient_records(
     main_records: list[dict],
     a91_records: list[dict],
 ):
-    """主表整列 upsert + 補表 partial update（只三欄）"""
+    """主表整列 upsert + 補表 partial update（複針/A91 三欄 + v20 申報人數三分類四欄）"""
+    from data_processor.clinic_report import A91_MIX_KEYS
+
     errors: list[str] = []
 
     if main_records:
@@ -4450,6 +4675,10 @@ def _import_outpatient_records(
                 "acu_complex_high_count": rec["acu_complex_high_count"],
                 "a91_count": rec["a91_count"],
             }
+            # v20：健保申報人數三分類（內科／內針／針傷）＋健保總人數
+            for k in A91_MIX_KEYS:
+                if k in rec:
+                    update_payload[k] = rec[k]
             if existing.data:
                 (
                     sb.table("doctor_outpatient_summary")
@@ -4473,6 +4702,11 @@ def _import_outpatient_records(
                 f"補表 (clinic={rec['clinic_id']}, doctor={rec['doctor_id']}, "
                 f"month={rec['service_month']})：{e}"
             )
+            if "nhi_mix" in str(e) and not any("migration_v19_to_v20" in x for x in errors):
+                errors.append(
+                    "👉 欄位 nhi_mix_* 不存在：請先在 Supabase SQL Editor 執行 "
+                    "migration_v19_to_v20.sql，再重傳 A91+複針 檔。"
+                )
     if a91_records:
         st.success(f"✅ A91+複針 補表處理 {a91_done}/{len(a91_records)} 筆")
 
