@@ -445,8 +445,25 @@ def page_dashboard():
                 st.altair_chart(pie3, use_container_width=True)
             with c_v2:
                 # 各醫師健保人次堆疊
-                doc_cat = visit_f[["診所", "醫師"] + list(cat_cols.values())].copy()
+                doc_cat = visit_f[["診所", "醫師", "clinic_id", "doctor_id"] + list(cat_cols.values())].copy()
                 doc_cat["醫師(診所)"] = doc_cat["醫師"] + "(" + doc_cat["診所"] + ")"
+                # 醫師排序原則（院長 2026-12-31）：先澤豐再澤沛；院內 負責醫 → 受雇醫（依到職日）→ 支援醫
+                from data_processor.doctor_config import doctor_order_keys, doctor_sort_key
+                try:
+                    dc_rows_dash = (sb.table("doctor_clinic")
+                                    .select("clinic_id, doctor_id, role, effective_from, effective_to")
+                                    .execute().data)
+                except Exception:
+                    dc_rows_dash = []
+                fz_id_d = next((c["id"] for c in clinics_data if c["short_name"] == "澤豐"), None)
+                fp_id_d = next((c["id"] for c in clinics_data if c["short_name"] == "澤沛"), None)
+                clinic_order_d = [c for c in (fz_id_d, fp_id_d) if c is not None]
+                okeys_d = doctor_order_keys(dc_rows_dash, max(sel_months), clinic_order_d)
+                pairs_d = sorted(
+                    set(zip(doc_cat["clinic_id"], doc_cat["doctor_id"], doc_cat["醫師(診所)"])),
+                    key=lambda p: doctor_sort_key(okeys_d, p[0], p[1], p[2], clinic_order_d),
+                )
+                doc_order = list(dict.fromkeys(p[2] for p in pairs_d))
                 doc_long = doc_cat.melt(
                     id_vars=["醫師(診所)"],
                     value_vars=list(cat_cols.values()),
@@ -456,7 +473,7 @@ def page_dashboard():
                 doc_long["類別"] = doc_long["類別"].map(col_to_label)
                 doc_long = doc_long[doc_long["人次"] > 0]
                 bar3 = alt.Chart(doc_long).mark_bar().encode(
-                    x=alt.X("醫師(診所):N", sort="-y"),
+                    x=alt.X("醫師(診所):N", sort=doc_order, axis=alt.Axis(labelAngle=0)),
                     y=alt.Y("人次:Q"),
                     color="類別:N",
                     tooltip=["醫師(診所)", "類別", "人次"],
@@ -500,7 +517,11 @@ def page_doctor_analysis():
     import altair as alt
 
     st.title("👨‍⚕️ 醫師個人業績分析")
-    st.caption("月份單選；永遠兩院都顯示，醫師標籤為「醫師(診所)」，澤豐（含支援醫師）在前、澤沛在後。")
+    st.caption(
+        "月份單選；永遠兩院都顯示，醫師標籤為「醫師(診所)」。"
+        "全頁醫師排序：先澤豐再澤沛；院內 負責醫 → 受雇醫（依到職日）→ 支援醫（依支援起日），"
+        "角色與日期取自「系統設定 → 醫師主檔」的配置。"
+    )
 
     sb = get_authed_client()
     try:
@@ -534,7 +555,24 @@ def page_doctor_analysis():
     did_to_name = {d["id"]: d["name"] for d in doctors_data}
     fz_id = next((c["id"] for c in clinics_data if c["short_name"] == "澤豐"), None)
     fp_id = next((c["id"] for c in clinics_data if c["short_name"] == "澤沛"), None)
-    clinic_rank = {fz_id: 0, fp_id: 1}
+
+    # 醫師排序原則（院長 2026-12-31）：先澤豐再澤沛；院內 負責醫 → 受雇醫（依到職日）→ 支援醫
+    from data_processor.doctor_config import doctor_order_keys, doctor_sort_key
+    try:
+        dc_rows_all = (sb.table("doctor_clinic")
+                       .select("clinic_id, doctor_id, role, effective_from, effective_to")
+                       .execute().data)
+    except Exception:
+        dc_rows_all = []
+    clinic_order = [c for c in (fz_id, fp_id) if c is not None]
+    order_keys = doctor_order_keys(dc_rows_all, sel_m, clinic_order)
+
+    def _rank_pairs(df: pd.DataFrame, name_col: str = "醫師名") -> list[int]:
+        """(clinic_id, doctor_id) → 依排序原則的整數名次（同一醫師多列同名次）"""
+        pairs = list(zip(df["clinic_id"], df["doctor_id"], df[name_col]))
+        ordered = sorted(set(pairs), key=lambda p: doctor_sort_key(order_keys, p[0], p[1], p[2], clinic_order))
+        pos = {p: i for i, p in enumerate(ordered)}
+        return [pos[p] for p in pairs]
 
     # ─── 1. 醫師人數分析（申報人數：內科／內針／針傷 堆疊）───
     st.divider()
@@ -565,8 +603,8 @@ def page_doctor_analysis():
         odf["診所"] = odf["clinic_id"].map(cid_to_short).fillna("?")
         odf["醫師名"] = odf["doctor_id"].map(did_to_name).fillna("?")
         odf["醫師"] = odf["醫師名"] + "(" + odf["診所"] + ")"
-        odf["診所序"] = odf["clinic_id"].map(clinic_rank).fillna(9)
-        odf = odf.sort_values(["診所序", "nhi_mix_total"], ascending=[True, False])
+        odf["醫師序"] = _rank_pairs(odf)
+        odf = odf.sort_values("醫師序")
         order_doc = odf["醫師"].tolist()
         long_doc = odf.melt(
             id_vars=["醫師", "診所", "nhi_mix_total"], value_vars=list(MIX_COLS.values()),
@@ -638,8 +676,8 @@ def page_doctor_analysis():
                 (r / t) if t else None
                 for r, t in zip(sub["returned"], sub["first_visit_total"])
             ]
-            sub["診所序"] = sub["clinic_id"].map(clinic_rank).fillna(9)
-            sub = sub.sort_values(["診所序", "first_visit_total"], ascending=[True, False])
+            sub["醫師序"] = _rank_pairs(sub)
+            sub = sub.sort_values("醫師序")
             order = sub["醫師"].tolist()
             cats = ["初診人數", "初診回診人數"]
             long_fv = pd.concat([
@@ -856,13 +894,18 @@ def _section_doctor_personal_compare(sb, sel_m: str | None = None):
         )
     else:
         st.divider()
-        st.caption("以下各圖：豐＝澤豐、沛＝澤沛、全＝「全院」（醫師跨院加總）。")
+        st.caption(
+            "以下各圖：豐＝澤豐、沛＝澤沛、全＝「全院」（醫師跨院加總）；"
+            "醫師順序同上（負責醫 → 受雇醫依到職日 → 支援醫）。"
+        )
 
     # 撈該月所有資料
     try:
         clinics_data = sb.table("clinics").select("id, short_name").execute().data
         doctors_data = sb.table("doctors").select("id, name").execute().data
-        dc_rows = sb.table("doctor_clinic").select("clinic_id, doctor_id").execute().data
+        dc_rows = (sb.table("doctor_clinic")
+                   .select("clinic_id, doctor_id, role, effective_from, effective_to")
+                   .execute().data)
         out_rows = (sb.table("doctor_outpatient_summary").select("*")
                     .eq("service_month", sel_m).execute().data)
         cash_rows = (sb.table("doctor_cash_monthly").select("*")
@@ -893,11 +936,33 @@ def _section_doctor_personal_compare(sb, sel_m: str | None = None):
         | set(out_idx.keys()) | set(visit_idx.keys())
         | set(sal_idx.keys()) | set(cash_idx.keys())
     )
-    fz_doctors = sorted({did_to_name[d_id] for (c_id, d_id) in keys_present
-                         if c_id == fz_id and d_id in did_to_name})
-    fp_doctors = sorted({did_to_name[d_id] for (c_id, d_id) in keys_present
-                         if c_id == fp_id and d_id in did_to_name})
-    all_doctors = sorted(set(fz_doctors) | set(fp_doctors))
+    # 排序原則（院長 2026-12-31）：先澤豐再澤沛；院內 負責醫 → 受雇醫（依到職日）→ 支援醫
+    from data_processor.doctor_config import (
+        doctor_order_keys, doctor_sort_key, doctor_sort_key_any,
+    )
+    clinic_order = [c for c in (fz_id, fp_id) if c is not None]
+    order_keys = doctor_order_keys(dc_rows, sel_m, clinic_order)
+    fz_doctors = sorted(
+        {did_to_name[d_id] for (c_id, d_id) in keys_present
+         if c_id == fz_id and d_id in did_to_name},
+        key=lambda n: doctor_sort_key(order_keys, fz_id, name_to_did[n], n, clinic_order),
+    )
+    fp_doctors = sorted(
+        {did_to_name[d_id] for (c_id, d_id) in keys_present
+         if c_id == fp_id and d_id in did_to_name},
+        key=lambda n: doctor_sort_key(order_keys, fp_id, name_to_did[n], n, clinic_order),
+    )
+    all_doctors = sorted(
+        set(fz_doctors) | set(fp_doctors),
+        key=lambda n: doctor_sort_key_any(order_keys, name_to_did[n], n),
+    )
+    doc_rank = {("澤豐", n): i for i, n in enumerate(fz_doctors)}
+    doc_rank.update({("澤沛", n): i for i, n in enumerate(fp_doctors)})
+    doc_rank.update({("全院", n): i for i, n in enumerate(all_doctors)})
+
+    def _doc_rank(group: str, label) -> int:
+        """各圖 rows 的「醫師」欄可能帶「（支援）」後綴 → 剝掉再查名次"""
+        return doc_rank.get((group, str(label).replace("（支援）", "")), 999)
 
     if not (fz_doctors or fp_doctors):
         st.info(f"{sel_m[:7]} 尚無門診統計或健保人數資料")
@@ -914,7 +979,8 @@ def _section_doctor_personal_compare(sb, sel_m: str | None = None):
             st.info(f"{title}：該月份無資料")
             return
         df = pd.DataFrame(rows)
-        order = df.sort_values(["排序", "醫師"])["顯示"].tolist()
+        df["醫師序"] = [_doc_rank(g, m) for g, m in zip(df["分組"], df["醫師"])]
+        order = df.sort_values(["排序", "醫師序", "醫師"])["顯示"].tolist()
         ch = alt.Chart(df).mark_bar().encode(
             x=alt.X("顯示:N", sort=order, axis=alt.Axis(labelAngle=-30, title=None)),
             y=alt.Y(f"{y_col}:Q"),
@@ -1059,7 +1125,8 @@ def _section_doctor_personal_compare(sb, sel_m: str | None = None):
         nur_part = df3.assign(類型="成本", 細項="護理師&助理成本",
                               金額=df3["護理師&助理成本"])[["顯示","分組","醫師","排序","類型","細項","金額"]]
         long3 = pd.concat([prod_part, sal_part, nur_part], ignore_index=True)
-        order3 = df3.sort_values(["排序","醫師"])["顯示"].tolist()
+        df3["醫師序"] = [_doc_rank(g, m) for g, m in zip(df3["分組"], df3["醫師"])]
+        order3 = df3.sort_values(["排序", "醫師序", "醫師"])["顯示"].tolist()
 
         ch3 = alt.Chart(long3).mark_bar().encode(
             x=alt.X("顯示:N", sort=order3, axis=alt.Axis(labelAngle=-30, title=None)),
@@ -1181,8 +1248,9 @@ def _section_doctor_personal_compare(sb, sel_m: str | None = None):
 
         if rows4:
             df4 = pd.DataFrame(rows4)
-            order4 = (df4[["顯示", "排序", "支援序", "醫師"]].drop_duplicates()
-                      .sort_values(["排序", "支援序", "醫師"])["顯示"].tolist())
+            df4["醫師序"] = [_doc_rank(g, m) for g, m in zip(df4["分組"], df4["醫師"])]
+            order4 = (df4[["顯示", "排序", "醫師序", "支援序", "醫師"]].drop_duplicates()
+                      .sort_values(["排序", "醫師序", "支援序", "醫師"])["顯示"].tolist())
             ch4 = alt.Chart(df4).mark_bar().encode(
                 x=alt.X("顯示:N", sort=order4,
                         axis=alt.Axis(labelAngle=-30, title=None)),

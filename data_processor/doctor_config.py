@@ -382,3 +382,71 @@ def doctor_employment_status(dc_rows: list[dict], today: date | None = None) -> 
 
 def previous_day(d: date) -> date:
     return d - timedelta(days=1)
+
+
+# ─── 圖表醫師排序（院長 2026-12-31）──────────────────────────
+# 原則：先澤豐再澤沛；院內 負責醫(director) → 受雇醫(regular，依到職日) → 支援醫(support，依支援起日)。
+ROLE_ORDER = {"director": 0, "regular": 1, "support": 2}
+ROLE_LABEL = {"director": "負責醫", "regular": "受雇醫", "support": "支援醫"}
+_UNCONFIGURED_ROLE_RANK = 9   # 不在 doctor_clinic 的 (診所, 醫師) → 排該診所最後、依姓名
+
+
+def _ef_from(r: dict) -> date:
+    return parse_date(r.get("effective_from")) or date.min
+
+
+def doctor_order_keys(
+    dc_rows: list[dict],
+    service_month: str | None,
+    clinic_order: list[int],
+) -> dict[tuple[int, int], tuple]:
+    """回傳 {(clinic_id, doctor_id): (診所序, 角色序, 到職日, doctor_id)}，直接當排序鍵。
+
+    - 角色：取該月有效的配置列（active_dc_rows）；該月無有效列（已離職／尚未到職）用最新一列。
+    - 到職日：該醫師在該診所所有配置列中最早的 effective_from（含已結束列；缺欄位視為最早）。
+    - clinic_order：診所顯示順序（[澤豐 id, 澤沛 id]）；不在清單的診所排最後。
+    """
+    crank = {cid: i for i, cid in enumerate(clinic_order)}
+    by_pair: dict[tuple[int, int], list[dict]] = {}
+    for r in dc_rows:
+        by_pair.setdefault((r["clinic_id"], r["doctor_id"]), []).append(r)
+    active: dict[tuple[int, int], dict] = {}
+    if service_month:
+        for r in active_dc_rows(dc_rows, service_month):
+            active[(r["clinic_id"], r["doctor_id"])] = r
+    keys: dict[tuple[int, int], tuple] = {}
+    for pair, rows in by_pair.items():
+        role_row = active.get(pair) or max(rows, key=_ef_from)
+        role = str(role_row.get("role") or "")
+        keys[pair] = (
+            crank.get(pair[0], len(crank)),
+            ROLE_ORDER.get(role, 3),
+            min(_ef_from(r) for r in rows),
+            pair[1],
+        )
+    return keys
+
+
+def doctor_sort_key(
+    keys: dict[tuple[int, int], tuple],
+    clinic_id: int,
+    doctor_id: int,
+    name: str = "",
+    clinic_order: list[int] | tuple[int, ...] = (),
+) -> tuple:
+    """單一 (診所, 醫師) 的排序鍵；不在配置表 → 該診所最後、依姓名。"""
+    k = keys.get((clinic_id, doctor_id))
+    if k:
+        return k
+    crank = list(clinic_order).index(clinic_id) if clinic_id in clinic_order else len(clinic_order)
+    return (crank, _UNCONFIGURED_ROLE_RANK, date.max, name)
+
+
+def doctor_sort_key_any(
+    keys: dict[tuple[int, int], tuple],
+    doctor_id: int,
+    name: str = "",
+) -> tuple:
+    """「全院」用：該醫師在各診所鍵中最前面的一個（先澤豐再澤沛、再角色、再到職日）。"""
+    cands = [k for (c, d), k in keys.items() if d == doctor_id]
+    return min(cands) if cands else (99, _UNCONFIGURED_ROLE_RANK, date.max, name)
